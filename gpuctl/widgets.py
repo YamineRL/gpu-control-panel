@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from textual.containers import Vertical
-from textual.widgets import DataTable
+from textual.widgets import DataTable, Static
 
 from .gpu_processes import GpuProcess
 
@@ -24,7 +24,14 @@ class ProcessPanel(Vertical):
         border: round $primary;
         padding: 0 1;
     }
-    ProcessPanel DataTable {
+    ProcessPanel #process-table {
+        height: 7;
+    }
+    ProcessPanel #gate-title {
+        height: 1;
+        color: $text-muted;
+    }
+    ProcessPanel #gate-table {
         height: 1fr;
     }
     ProcessPanel DataTable > .datatable--cursor {
@@ -39,12 +46,17 @@ class ProcessPanel(Vertical):
 
     def compose(self):
         yield DataTable(id="process-table", cursor_type="row", zebra_stripes=True)
+        # Which client sent each engine request (strata-gate /gate/status).
+        yield Static("Requests via strata-gate (newest first)", id="gate-title", markup=False)
+        yield DataTable(id="gate-table", cursor_type="row", zebra_stripes=True)
 
     def on_mount(self) -> None:
         table = self.query_one("#process-table", DataTable)
         table.add_columns(
             "PID", "USER", "DEV", "TYPE", "GPU%", "GPU MEM", "CPU%", "HOST MEM", "Command"
         )
+        gate = self.query_one("#gate-table", DataTable)
+        gate.add_columns("STARTED", "STATE", "CLIENT", "CLASS", "KIND", "MODEL", "TIME")
 
     def update_processes(self, processes: list[GpuProcess]) -> None:
         table = self.query_one("#process-table", DataTable)
@@ -64,3 +76,12 @@ class ProcessPanel(Vertical):
             )
         if not processes:
             table.add_row("", "", "", "", "", "", "", "", "(no processes found using the GPU)")
+
+    def update_gate(self, rows: list[tuple[str, ...]], error: str | None = None) -> None:
+        """Rows from ``gate_clients.gate_rows``; an error shows as one line."""
+        table = self.query_one("#gate-table", DataTable)
+        table.clear()
+        for row in rows:
+            table.add_row(*row)
+        if not rows:
+            table.add_row("", "", "", "", "", f"({error or 'no requests yet'})", "")

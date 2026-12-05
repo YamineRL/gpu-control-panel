@@ -6,6 +6,30 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-05
+
+### Added
+
+- **Gate lock** (`g`): see who asked strata-gate for each model swap or
+  load, block model changes (lock to the loaded model or to one model), and
+  unload the model.
+- **Request clients**: the process panel (`v`) lists strata-gate requests
+  with the client that sent each one.
+- **Request phases** (`r`): Recent requests can show one line per phase
+  (read, gen, gap) with its tokens, time and speed.
+- The READ column uses the engine's own read-token count when it has one.
+
+### Changed
+
+- Reload the fan curve config is now `R` (was `r`).
+
+### Fixed
+
+- No false swap rows when the same llama.cpp model is selected again.
+- Prompt read progress on servers that grow the prompt count while they read
+  it, or count the pending draft while they decode.
+- Short answers that end between two polls still get a TOK/S estimate.
+
 ## [1.1.42] - 2026-11-01
 
 ### Added
@@ -149,7 +173,8 @@ development line, with no state files to migrate.
 - `TempPanel`, `FanPanel` and `PowerPanel`, and their `ProgressBar` rules in
   `styles.tcss`.
 
-[Unreleased]: https://github.com/YamineRL/gpu-control-panel/compare/v1.1.42...HEAD
+[Unreleased]: https://github.com/YamineRL/gpu-control-panel/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/YamineRL/gpu-control-panel/compare/v1.1.42...v1.2.0
 [1.1.42]: https://github.com/YamineRL/gpu-control-panel/compare/v1.1.0...v1.1.42
 [1.1.0]: https://github.com/YamineRL/gpu-control-panel/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/YamineRL/gpu-control-panel/releases/tag/v1.0.0

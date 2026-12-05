@@ -28,13 +28,14 @@ from textual.widgets import Button, Footer, Header, Static
 
 from .dashboard import HostPanel, Meters, RequestTable, StatusStrip, TileGrid
 from .fancurve import FanCurveController, load_config, save_config
+from .gate_clients import fetch_gate_rows
 from .gpu_processes import GpuProcessMonitor
 from .graphs import ChartView, Series, Threshold
 from .host import HostSample, HostSource
 from .hwmon import HwmonNotFoundError, HwmonSource, Sample
 from .llama import InferenceSnapshot, LlamaMonitor
 from .privileged import RootFanHelper, sudo_write
-from .screens import HwmonMissingApp, PasswordModal, SetSpeedModal
+from .screens import GateModal, HwmonMissingApp, PasswordModal, SetSpeedModal
 from .widgets import ProcessPanel
 
 TIMEFRAMES: list[tuple[str, int]] = [
@@ -249,9 +250,11 @@ class InferenceUpdated(Message):
 class GpuProcessesScanned(Message):
     """Result of one /proc scan, posted from the scan worker thread."""
 
-    def __init__(self, processes: list) -> None:
+    def __init__(self, processes: list, gate_rows: list | None = None, gate_error: str | None = None) -> None:
         super().__init__()
         self.processes = processes
+        self.gate_rows = gate_rows or []
+        self.gate_error = gate_error
 
 
 class GpuCtlApp(App):
@@ -270,7 +273,8 @@ class GpuCtlApp(App):
         Binding("ctrl+c", "quit", "Quit", show=False),
         Binding("c", "toggle_curve", "Curve"),
         Binding("p", "cycle_profile", "Profile"),
-        Binding("r", "reload_curve", "Reload curve", show=False),
+        Binding("R", "reload_curve", "Reload curve", show=False),
+        Binding("r", "toggle_request_detail", "Request detail"),
         Binding("a", "set_auto", "Firmware auto"),
         Binding("m", "set_manual", "Manual"),
         Binding("plus", "fan_increase", "Fan +5%"),
@@ -283,6 +287,7 @@ class GpuCtlApp(App):
         Binding("v", "toggle_processes", "Processes"),
         Binding("i", "toggle_inference", "Tiles"),
         Binding("t", "cycle_layout", "Layout"),
+        Binding("g", "gate", "Gate lock"),
         Binding("0", "jump_pct(0)", "0%", show=False),
         Binding("1", "jump_pct(10)", "10%", show=False),
         Binding("2", "jump_pct(20)", "20%", show=False),
@@ -349,7 +354,7 @@ class GpuCtlApp(App):
             yield Static(
                 "c = fan curve on/off  |  p = curve profile  |  a = firmware auto  |  "
                 "0-9 / s = manual %  |  [ / ] = timeframe  |  v = processes  |  "
-                "i = tiles  |  t = layout",
+                "i = tiles  |  t = layout  |  g = gate lock / who loads models",
                 id="control-hint",
             )
         yield Footer()
@@ -706,6 +711,9 @@ class GpuCtlApp(App):
 
     # -------------------------------------------------------------- processes
 
+    def action_gate(self) -> None:
+        self.push_screen(GateModal())
+
     def action_toggle_processes(self) -> None:
         self.show_processes = not self.show_processes
 
@@ -738,11 +746,19 @@ class GpuCtlApp(App):
             )
         except Exception:
             processes = []
+        try:
+            gate_rows, gate_error = fetch_gate_rows()
+        except Exception as exc:  # the panel must not die on a gate quirk
+            gate_rows, gate_error = [], str(exc)
         self._scanning_processes = False
-        self.post_message(GpuProcessesScanned(processes))
+        self.post_message(GpuProcessesScanned(processes, gate_rows, gate_error))
 
     def on_gpu_processes_scanned(self, message: GpuProcessesScanned) -> None:
         self._apply_processes(message.processes)
+        try:
+            self.query_one(ProcessPanel).update_gate(message.gate_rows, message.gate_error)
+        except Exception:
+            pass  # widget not mounted / not visible yet
 
     def _apply_processes(self, processes: list) -> None:
         try:
@@ -881,6 +897,11 @@ class GpuCtlApp(App):
             self.notify(f"Fan curve profile: {name}", timeout=2)
         else:
             self.notify(f"Fan curve profile: {name} (press c to run it)", timeout=3)
+
+    def action_toggle_request_detail(self) -> None:
+        tables = self.query(RequestTable)
+        if tables:
+            tables.first().toggle_detail()
 
     def action_reload_curve(self) -> None:
         config, error = load_config()

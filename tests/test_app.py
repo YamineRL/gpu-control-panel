@@ -433,6 +433,109 @@ def test_history_rate_is_run_mean() -> None:
         llama.time, llama.fetch_slots = original_time, original_fetch
 
 
+def test_short_answer_gets_a_rate() -> None:
+    """An answer seen in only one generate poll still gets a tok/s.
+
+    omp tool steps on the 27B finish in 2-6 s, so a 2 s poll sees the
+    writing phase once; those rows showed "-" (2026-11-09). Read seen at
+    t=2, 60 tokens out at t=4, done at t=6: 60 / 2 s = 30 tok/s.
+    """
+    from gpuctl import llama
+
+    clock = {"t": 100.0}
+    payloads: list[list[dict]] = []
+
+    class FakeTime:
+        @staticmethod
+        def monotonic() -> float:
+            return clock["t"]
+
+        strftime = staticmethod(__import__("time").strftime)
+        localtime = staticmethod(__import__("time").localtime)
+        time = staticmethod(__import__("time").time)
+
+    original = (llama.time, llama.fetch_slots, llama.GATE_STATUS_URL)
+    llama.time = FakeTime
+    llama.fetch_slots = lambda target: ((payloads.pop(0) if payloads else []), None)
+    llama.GATE_STATUS_URL = "off"
+    try:
+        monitor = llama.LlamaMonitor()
+        monitor._target = llama.LlamaTarget(base_url="http://fake", model="test.gguf")
+        monitor._next_discovery = float("inf")
+        steps = [
+            (0.0, _slot(task=1, processed=0, cached=900, prompt=1000, decoded=0)),
+            (2.0, _slot(task=1, processed=100, cached=900, prompt=1000, decoded=0)),
+            (4.0, _slot(task=1, processed=100, cached=900, prompt=1060, decoded=60)),
+            (6.0, _slot(task=1, processed=0, cached=0, prompt=0, decoded=0, processing=False)),
+        ]
+        for moment, slot in steps:
+            clock["t"] = 100.0 + moment
+            payloads.append([slot])
+            snapshot = monitor.poll()
+        record = snapshot.history[0]
+        assert record.tok_s is not None and 29.5 <= record.tok_s <= 30.5, record.tok_s
+    finally:
+        llama.time, llama.fetch_slots, llama.GATE_STATUS_URL = original
+
+
+def test_growing_prompt_counter_stays_prefill() -> None:
+    """A build that grows n_prompt_tokens batch by batch is still reading.
+
+    Shape seen live on the DSpine fork (2026-11-09): n_prompt_tokens equals
+    cached + processed during the whole read, so the old check called it
+    "generate" 2 s in and the row's rate counted the read time. Here the
+    read takes 6 s, then 100 tokens come out over 4 s. While decoding,
+    n_prompt_tokens also counts the pending draft (7 tokens at n-max 7): the row must show
+    25 tok/s and the model must be the gate's loaded_model, not the file.
+    """
+    from gpuctl import llama
+
+    clock = {"t": 100.0}
+    payloads: list[list[dict]] = []
+
+    class FakeTime:
+        @staticmethod
+        def monotonic() -> float:
+            return clock["t"]
+
+        strftime = staticmethod(__import__("time").strftime)
+        localtime = staticmethod(__import__("time").localtime)
+        time = staticmethod(__import__("time").time)
+
+    gate = {"loaded_model": "Qwen-27B-dspine", "recent": []}
+    original = (llama.time, llama.fetch_slots, llama._http_json)
+    llama.time = FakeTime
+    llama.fetch_slots = lambda target: ((payloads.pop(0) if payloads else []), None)
+    llama._http_json = lambda url, key, timeout: (gate, None)
+    try:
+        monitor = llama.LlamaMonitor()
+        monitor._target = llama.LlamaTarget(base_url="http://fake", model="Qwen-27B-mtp")
+        monitor._model = "Qwen-27B-mtp"
+        monitor._next_discovery = float("inf")
+        steps = [
+            (0.0, _slot(task=1, processed=0, cached=30000, prompt=30000, decoded=0)),
+            (2.0, _slot(task=1, processed=1024, cached=30000, prompt=31024, decoded=0)),
+            (4.0, _slot(task=1, processed=2048, cached=30000, prompt=32048, decoded=0)),
+            (6.0, _slot(task=1, processed=3072, cached=30000, prompt=33072, decoded=0)),
+            (7.0, _slot(task=1, processed=3072, cached=30000, prompt=33080, decoded=1)),
+            (9.0, _slot(task=1, processed=3072, cached=30000, prompt=33130, decoded=51)),
+            (11.0, _slot(task=1, processed=3072, cached=30000, prompt=33180, decoded=101)),
+            (12.0, _slot(task=1, processed=0, cached=0, prompt=0, decoded=0, processing=False)),
+        ]
+        states = []
+        for moment, slot in steps:
+            clock["t"] = 100.0 + moment
+            payloads.append([slot])
+            snapshot = monitor.poll()
+            states.append(snapshot.state)
+        assert states[:4] == ["prefill"] * 4, states
+        record = snapshot.history[0]
+        assert record.tok_s is not None and 24.5 <= record.tok_s <= 25.5, record.tok_s
+        assert record.model == "Qwen-27B-dspine", record.model
+    finally:
+        llama.time, llama.fetch_slots, llama._http_json = original
+
+
 def test_inference_rates() -> None:
     """Prefill/decode rates come from counter deltas over the right window.
 
@@ -755,6 +858,28 @@ def test_graph_span_fills_width() -> None:
     changes = sum(1 for x, y in zip(spans, spans[1:]) if x != y)
     assert changes <= 6, changes
 
+def test_llama_swap_docker_child_uses_proxy_port() -> None:
+    """A Docker child's ``--port`` is the container port; the proxy URL wins.
+
+    Gyro-Coder-L runs ``docker run -p 127.0.0.1:8099:8080 ... --port 8080``.
+    Reading --port gave a dead 8080 target, so the tile strip showed nothing.
+    """
+    from gpuctl import llama
+
+    cmd = (
+        "sh -c 'docker rm -f g >/dev/null 2>&1; exec docker run --rm "
+        "-p 127.0.0.1:8099:8080 img -m /models/x.gguf --port 8080'"
+    )
+    reply = {"running": [{"model": "g", "state": "ready", "cmd": cmd,
+                          "proxy": "http://127.0.0.1:8099", "name": "G"}]}
+    saved = llama._http_json
+    llama._http_json = lambda *a, **k: (reply, None)
+    try:
+        targets = llama._candidate_from_llama_swap()
+    finally:
+        llama._http_json = saved
+    assert [t.base_url for t in targets] == ["http://127.0.0.1:8099"], targets
+
 def test_llama_swap_shell_wrapper() -> None:
     """A ``sh -c '... --port 8092'`` command must yield the real port.
 
@@ -813,7 +938,7 @@ def test_request_rows_stay_on_one_line_at_any_width() -> None:
                            tok_s=24.0, duration_s=104.9)
 
     async def run() -> None:
-        for width in (64, 46, 36):
+        for width in (76, 46, 36):
             async with Harness().run_test(size=(width, 12)) as pilot:
                 table.update_records((record,) * 5)
                 await pilot.pause()
@@ -821,10 +946,45 @@ def test_request_rows_stay_on_one_line_at_any_width() -> None:
                 room = table.query_one("#req-head").size.width - 1
                 for line in table.query_one("#req-body", Static).render().plain.splitlines():
                     assert len(line) <= room, (width, len(line), room)
-                if width >= 64:
+                if width >= 76:
                     assert len(table._columns) == len(table.COLUMNS)
                 else:
                     assert len(table._columns) < len(table.COLUMNS)
+
+    asyncio.run(run())
+
+
+def test_request_detail_splits_phases() -> None:
+    """r view: each request shows its read, gen and gap as their own lines."""
+    from textual.app import App
+    from textual.widgets import Static
+    from gpuctl.dashboard import RequestTable
+    from gpuctl.llama import RequestRecord
+
+    table = RequestTable()
+
+    class Harness(App):
+        def compose(self):
+            yield table
+
+    older = RequestRecord(at=1_700_000_000.0, prompt_tokens=40_000, reused_tokens=30_000,
+                          output_tokens=500, tok_s=20.0, read_s=40.0, decode_s=25.0,
+                          read_tokens=10_000, duration_s=70.0)
+    newer = RequestRecord(at=1_700_000_080.0, prompt_tokens=41_000, reused_tokens=40_000,
+                          output_tokens=900, tok_s=18.0, read_s=5.0, duration_s=55.0,
+                          kind="compaction")
+
+    async def run() -> None:
+        async with Harness().run_test(size=(60, 14)) as pilot:
+            table.update_records((newer, older))
+            table.toggle_detail()
+            await pilot.pause()
+            lines = table.query_one("#req-body", Static).render().plain.splitlines()
+            phases = [l.split()[1] if l[:1].isdigit() else l.split()[0] for l in lines]
+            assert phases == ["c-gen", "c-read", "gap", "gen", "read"], lines
+            assert "250" in lines[4] and "10.0s" in lines[2], lines
+            # gen time is the engine decode time, not total minus read
+            assert "25.0s" in lines[3], lines
 
     asyncio.run(run())
 
@@ -1069,9 +1229,94 @@ async def _drive_app(app: GpuCtlApp, hwmon: HwmonSource) -> None:
         await pilot.pause()
         assert app.show_inference is False
 
+def test_gate_rows_name_the_client() -> None:
+    """The v panel shows which client sent each gate request, narrow and newest first."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from gpuctl import gate_clients
+
+    start = time.mktime((2026, 12, 4, 10, 0, 0, 0, 0, -1)) * 1000
+    body = {
+        "queue": [{"pos": 0, "id": 9, "cls": "seat", "who": "engineer ses_q1",
+                   "model": "qwen3.8-flash-next-iq3_xxs", "waiting_s": 75}],
+        "recent": [
+            {"id": 8, "cls": "owner", "kind": "chat", "model": "qwen3.8-flash-next-iq3_xxs",
+             "who": "omp/19.3.0", "start": start + 60_000, "end": None},
+            {"id": 7, "cls": "owner", "kind": "compaction", "model": "m",
+             "who": "session ses_mac", "start": start, "end": start + 42_000},
+            {"id": 6, "cls": "owner", "kind": "chat", "model": "m",
+             "who": "OpenAI/Python 1.99.0", "start": start, "end": start + 1_000},
+            {"id": 5, "cls": "owner", "kind": "chat", "model": "m",
+             "who": "a-very-long-client-name/1.2.3", "start": start, "end": start + 1_000},
+            "broken entry",
+        ],
+    }
+    rows = gate_clients.gate_rows(body, now=(start + 90_000) / 1000)
+    assert rows == [
+        ("--", "queued", "oc:engineer", "seat", "", "qwen3.8-flash-next-iq3_…", "1m15"),
+        ("10:01:00", "running", "omp/19.3.0", "owner", "chat", "qwen3.8-flash-next-iq3_…", "30s"),
+        ("10:00:00", "done", "opencode", "owner", "compact", "m", "42s"),
+        ("10:00:00", "done", "openai-py", "owner", "chat", "m", "1s"),
+        ("10:00:00", "done", "a-very-long-c…", "owner", "chat", "m", "1s"),
+    ], rows
+    assert gate_clients.gate_rows(None) == []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            payload = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        fetched, error = gate_clients.fetch_gate_rows(
+            f"http://127.0.0.1:{server.server_port}/gate/status")
+        assert error is None and [r[2] for r in fetched][:3] == ["oc:engineer", "omp/19.3.0", "opencode"]
+    finally:
+        server.shutdown()
+    assert gate_clients.fetch_gate_rows("off") == ([], "gate polling is off")
+
+
 
 def test_app() -> None:
     asyncio.run(_app_checks())
+
+
+def test_reselecting_the_same_model_is_not_a_swap() -> None:
+    """llama.cpp names the GGUF, the gate names the llama-swap key: one model.
+
+    2026-12-04: each Qwen4 request re-selected the target (file name) and then
+    started a request (gate key), so the table showed two swap rows a minute.
+    """
+    import tempfile
+    from gpuctl import llama
+
+    saved = (llama.discover_targets, llama.fetch_slots, llama.fetch_props)
+    gguf = "/m/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf"
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["XDG_STATE_HOME"] = tmp
+        try:
+            llama.discover_targets = lambda: [llama.LlamaTarget(base_url="http://x", origin="llama-swap")]
+            llama.fetch_slots = lambda target: ([], None)
+            llama.fetch_props = lambda target: {"model_path": gguf}
+            monitor = llama.LlamaMonitor()
+            monitor._gate_model = lambda: "qwen4-35b-a3b"
+            for _ in range(3):
+                monitor._target = None
+                monitor._select_target()
+                monitor._start_pending(0.0, 100, 0, 0)
+            swaps = [r.model for r in monitor._archive if r.status == "swap"]
+            assert swaps == [], swaps
+        finally:
+            llama.discover_targets, llama.fetch_slots, llama.fetch_props = saved
 
 
 def test_gpu_process_counts_each_client_once() -> None:
@@ -1111,6 +1356,61 @@ def test_gpu_process_counts_each_client_once() -> None:
         assert abs(second.gpu_pct - 60.0) < 0.01, second.gpu_pct
 
 
+def test_gate_lock_and_audit() -> None:
+    """The lock file round-trips and the gate's events reach the panel text."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from gpuctl import gatelock
+
+    body = {
+        "lock": "none",
+        "loaded_model": "qwen-a",
+        "events": [
+            {"t": 1762200000000, "kind": "swap", "who": "fusion ses_abc",
+             "model": "gyro", "from": "qwen-a"},
+        ],
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            payload = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        info = gatelock.fetch_gate(f"http://127.0.0.1:{server.server_port}/gate/status")
+        assert info.reachable and info.has_events and info.lock == "none"
+        line = gatelock.format_event(info.events[0])
+        assert "SWAP" in line and "fusion ses_abc" in line and "gyro" in line, line
+        body.pop("events")  # an old gate has no events key
+        old = gatelock.fetch_gate(f"http://127.0.0.1:{server.server_port}/gate/status")
+        assert old.reachable and not old.has_events
+    finally:
+        server.shutdown()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "sub" / "lock"
+        assert gatelock.read_lock(path) is None
+        gatelock.write_lock("none", path)
+        assert gatelock.read_lock(path) == "none"
+        gatelock.write_lock(None, path)
+        assert gatelock.read_lock(path) is None
+        gatelock.write_lock(None, path)  # releasing twice is fine
+
+    # an unreachable gate reports an error, never raises
+    down = gatelock.fetch_gate("http://127.0.0.1:1/gate/status")
+    assert not down.reachable and down.error
+
+
 if __name__ == "__main__":
     test_snapped_window_scrolls()
     test_session_extremes()
@@ -1130,11 +1430,18 @@ if __name__ == "__main__":
     test_graph_span_fills_width()
     test_inference_rates()
     test_history_rate_is_run_mean()
+    test_growing_prompt_counter_stays_prefill()
+    test_short_answer_gets_a_rate()
     test_gate_marks_compaction()
     test_llama_swap_shell_wrapper()
+    test_llama_swap_docker_child_uses_proxy_port()
     test_strata_metrics_snapshot()
     test_request_rows_stay_on_one_line_at_any_width()
+    test_request_detail_splits_phases()
     test_history_survives_model_swap()
+    test_reselecting_the_same_model_is_not_a_swap()
     test_gpu_process_counts_each_client_once()
+    test_gate_lock_and_audit()
+    test_gate_rows_name_the_client()
     test_app()
     print("all checks passed")

@@ -45,6 +45,9 @@ table, and it drives the fan itself when you want a real curve.
   value. Any manual key stops the curve.
 - **GPU processes.** `v` opens a table of the processes with a DRM fd on the
   card: user, engine type, GPU%, VRAM, CPU% and command line.
+  Under it, the requests from strata-gate's `/gate/status` (queued, running,
+  done) show which client sent each one (`omp/19.3.0`, `oc:<agent>`,
+  `openai-py`, or the `X-Strata-Client` header). `GPUCTL_GATE_URL=off` hides it.
 
 The UI never blocks on a read or a redraw: hwmon, the inference endpoint, the
 `/proc` reads and the process scan all run on worker threads or on short
@@ -105,7 +108,8 @@ Pass `--debug` to show the discovered hwmon path as a startup toast.
 | `q` / `Ctrl+C` | Quit |
 | `c` | Fan curve on / off |
 | `p` | Next fan curve profile |
-| `r` | Reload the fan curve config |
+| `r` | Recent requests: one row per request, or one line per phase (read, gen, gap) |
+| `R` | Reload the fan curve config |
 | `a` | Fan mode: firmware auto |
 | `m` | Fan mode: manual |
 | `+` / `-` | Fan speed +5% / -5% |
@@ -227,7 +231,7 @@ To start from a clean, fully commented example instead of the defaults:
 cp examples/fancurve.example.json .gpuctl_fancurve.json
 ```
 
-Edit it and press `r` to reload. A bad file is reported and ignored, and the
+Edit it and press `R` to reload. A bad file is reported and ignored, and the
 built-in defaults are used. Fields per profile:
 
 ```json

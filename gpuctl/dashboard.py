@@ -35,6 +35,9 @@ from .llama import (
     format_rate,
     format_seconds,
     format_tokens,
+    gap_before,
+    new_tokens,
+    read_rate,
     status_word,
 )
 
@@ -426,6 +429,16 @@ class HeroStrip(Horizontal):
         width = card.line_width()
         total = snapshot.prompt_total
         rate = snapshot.prefill_tps if snapshot.prefill_tps is not None else snapshot.last_prefill_tps
+        if snapshot.state == "prefill" and total and not snapshot.prompt_total_known:
+            # Size unknown until the read ends: show the count and speed only.
+            b = Text()
+            b.append(f"{format_tokens(snapshot.prompt_processed)} read", style="bold " + PREFILL_COLOR)
+            if rate:
+                b.append(f"   {format_rate(rate)} tok/s", style="grey62")
+            b.append("   size unknown", style="grey50")
+            card.border_title = "PROMPT · reading"
+            card.paint_card("…", PREFILL_COLOR, _fill_bar(None, width, PREFILL_COLOR), b)
+            return
         if snapshot.state == "prefill" and total:
             done = min(snapshot.prompt_processed + snapshot.prompt_cached, total)
             pct = done / total * 100
@@ -968,7 +981,6 @@ class Meters(Vertical):
             )
         )
 
-
         rpm = f"{sample.fan_rpm} RPM" if sample.fan_rpm is not None else "no tach"
         self.query_one("#meter-fan", Static).update(
             self._row("FAN", pct, rpm, style="cyan")
@@ -1104,15 +1116,23 @@ class RequestTable(Vertical):
         ("out", "OUTPUT", 6, "right"),
         ("rate", "TOK/S", 5, "right"),
         ("read", "READ", 5, "right"),
+        ("rrate", "RD/S", 4, "right"),
+        ("gap", "GAP", 5, "right"),
         ("dur", "TOTAL", 5, "right"),
     )
-    DROP_ORDER = ("reuse", "read", "state", "dur", "prompt")
+    DROP_ORDER = ("gap", "reuse", "read", "state", "dur", "prompt", "rrate")
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         self.border_title = "Recent requests"
         self._records: tuple[RequestRecord, ...] = ()
         self._columns = self.COLUMNS
+        self.detail = False  # r: one line per phase instead of per request
+
+    def toggle_detail(self) -> None:
+        self.detail = not self.detail
+        self.border_title = "Recent requests (phases)" if self.detail else "Recent requests"
+        self.refresh_table()
 
     def on_resize(self) -> None:
         if self._records:
@@ -1157,6 +1177,11 @@ class RequestTable(Vertical):
             head.update("")
             body.update(Text("no requests yet", style="grey62"))
             return
+        if self.detail:
+            head.update(Text(f"{'STARTED':<8} {'PHASE':<8} {'TOKENS':>6} {'TIME':>5} {'TOK/S':>5}",
+                             style="bold grey62"))
+            body.update(self._detail_lines())
+            return
         self._columns = self._fit_columns()
         header = Text()
         for index, (_key, name, width, justify) in enumerate(self._columns):
@@ -1169,7 +1194,8 @@ class RequestTable(Vertical):
         for index, record in enumerate(self._records):
             if index:
                 table.append("\n")
-            table.append_text(self._row(record))
+            older = self._records[index + 1] if index + 1 < len(self._records) else None
+            table.append_text(self._row(record, older))
         body.update(table)
 
     # What the table calls a request's state. Long words would push the
@@ -1181,7 +1207,7 @@ class RequestTable(Vertical):
         "failed": "indian_red",
     }
 
-    def _row(self, record: RequestRecord) -> Text:
+    def _row(self, record: RequestRecord, older: RequestRecord | None = None) -> Text:
         if record.status == "swap":
             return self._divider(record)
         stamp = (
@@ -1197,6 +1223,11 @@ class RequestTable(Vertical):
             label = "compact"
         duration = format_seconds(record.duration_s)
         read = format_seconds(record.read_s)
+        # Speeds get one color each: prompt read cyan, output green.
+        # A compaction row shows both in its own orchid.
+        compaction = record.kind == "compaction"
+        read_style = "orchid" if compaction else "dark_turquoise"
+        out_style = "orchid" if compaction else "pale_green3"
         cells = {
             "time": (f"{stamp:<8}", "grey62"),
             "state": (f"{label:<7}", style),
@@ -1208,8 +1239,10 @@ class RequestTable(Vertical):
                 "grey62",
             ),
             "out": (f"{format_tokens(record.output_tokens):>6}", ""),
-            "rate": (f"{format_rate(record.tok_s):>5}", "grey62"),
+            "rate": (f"{format_rate(record.tok_s):>5}", out_style),
             "read": (f"{read:>5}", "grey62"),
+            "rrate": (f"{format_rate(read_rate(record), compact=True):>4}", read_style),
+            "gap": (f"{format_seconds(gap_before(record, older)):>5}", "grey50"),
             "dur": (f"{duration:>5}", "grey62"),
         }
         row = Text()
@@ -1220,6 +1253,46 @@ class RequestTable(Vertical):
             row.append(text, style=cell_style)
         return row
 
+
+    def _detail_lines(self) -> Text:
+        """Newest first. Per request: gen, then read, then the gap before it.
+
+        A compaction request shows "c-gen" / "c-read" in orchid.
+        """
+        out = Text()
+
+        def line(stamp: str, phase: str, tokens: str, secs: str, rate: str, style: str) -> None:
+            if out.plain:
+                out.append("\n")
+            out.append(f"{stamp:<8} ", style="grey62")
+            out.append(f"{phase:<8} ", style=style)
+            out.append(f"{tokens:>6} {secs:>5} ", style="grey74")
+            out.append(f"{rate:>5}", style=style)
+
+        records = self._records
+        for index, record in enumerate(records):
+            if record.status == "swap":
+                if out.plain:
+                    out.append("\n")
+                out.append(self._divider(record))
+                continue
+            older = records[index + 1] if index + 1 < len(records) else None
+            compaction = record.kind == "compaction"
+            stamp = time.strftime("%H:%M:%S", time.localtime(record.at)) if record.at > 0 else "--"
+            gen_s = record.decode_s  # engine decode time only, never total minus read
+            running = record.status == "running"
+            line(stamp, ("c-gen" if compaction else "gen") + ("*" if running else ""),
+                 format_tokens(record.output_tokens), format_seconds(gen_s),
+                 format_rate(record.tok_s), "orchid" if compaction else "pale_green3")
+            new = new_tokens(record)
+            line("", "c-read" if compaction else "read",
+                 format_tokens(new), format_seconds(record.read_s),
+                 format_rate(read_rate(record), compact=True),
+                 "orchid" if compaction else "dark_turquoise")
+            gap = gap_before(record, older)
+            if gap is not None:
+                line("", "gap", "", format_seconds(gap), "", "grey50")
+        return out
 
     def _divider(self, record: RequestRecord) -> Text:
         """A rule across the table where the model was swapped."""
@@ -1236,6 +1309,8 @@ class RequestTable(Vertical):
 RAM_USED = "#e070ff"
 RAM_CACHE = "#3d7bd9"
 SWAP_COLOR = "#f5c56b"
+ENGINE_OWN = "#ff8c42"
+ENGINE_CACHE = "#4fd1c5"
 
 
 def _load_style(pct: float | None) -> str:
@@ -1326,20 +1401,38 @@ class HostPanel(Static):
         if not total or host.ram_used is None:
             line.append("n/a", style="grey30")
             return line
+        from .gatelock import engine_ram
+
         used = host.ram_used
         cache = min(host.ram_cache or 0, max(0, total - used))
-        free = max(0, total - used - cache)
+        # The model engine's share, split out of used and cache: its own memory
+        # (anon) and the expert files it keeps in the page cache.
+        eng = engine_ram()
+        e_own = min(eng.own, used)
+        e_cache = min(eng.cache, cache)
+        used -= e_own
+        cache -= e_cache
+        free = max(0, total - used - cache - e_own - e_cache)
         legend = Text()
-        legend.append(f" used {_fmt_gb(used / GIB)}", style=RAM_USED)
+        if eng.name:
+            legend.append(f" {eng.name} {_fmt_gb((e_own + e_cache) / GIB)}", style=ENGINE_CACHE)
+            legend.append(f" (own {_fmt_gb(e_own / GIB)}", style=ENGINE_OWN)
+            legend.append(f" experts {_fmt_gb(e_cache / GIB)}", style=ENGINE_CACHE)
+            legend.append(f", cap {_fmt_gb(eng.cap / GIB, 0)})" if eng.cap else ")", style="grey62")
+        legend.append(f"  used {_fmt_gb(used / GIB)}", style=RAM_USED)
         legend.append(f"  cache {_fmt_gb(cache / GIB)}", style=RAM_CACHE)
         legend.append(f"  free {_fmt_gb(free / GIB)}", style="grey62")
         legend.append(f" / {_fmt_gb(total / GIB, 0)} GB", style="grey62")
         bar_width = max(8, width - 5 - len(legend.plain))
-        used_cells = round(bar_width * used / total)
-        cache_cells = min(bar_width - used_cells, round(bar_width * cache / total))
-        line.append("█" * used_cells, style=RAM_USED)
-        line.append("█" * cache_cells, style=RAM_CACHE)
-        line.append("░" * (bar_width - used_cells - cache_cells), style="grey30")
+        cells = []
+        left = bar_width
+        for part, style in ((e_own, ENGINE_OWN), (e_cache, ENGINE_CACHE), (used, RAM_USED), (cache, RAM_CACHE)):
+            n = min(left, round(bar_width * part / total))
+            cells.append((n, style))
+            left -= n
+        for n, style in cells:
+            line.append("█" * n, style=style)
+        line.append("░" * left, style="grey30")
         line += legend
         return line
 

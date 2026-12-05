@@ -104,7 +104,9 @@ class RequestRecord:
     reused_tokens: int = 0
     output_tokens: int = 0
     tok_s: float | None = None
-    read_s: float | None = None  # time spent reading the prompt
+    read_s: float | None = None  # engine time reading the prompt (prompt_ms)
+    decode_s: float | None = None  # engine time writing the answer (decode_ms)
+    read_tokens: int | None = None  # tokens the engine read (prompt_read), None: old engine
     kind: str = ""  # "compaction" when the gate marked it, else ""
     duration_s: float | None = None
     # The model that served it. For a "swap" divider, the model swapped to.
@@ -128,6 +130,9 @@ class InferenceSnapshot:
     prompt_processed: int = 0
     prompt_cached: int = 0
     prompt_total: int = 0
+    # False when the server reports the prompt size only as far as it has
+    # read it (the Gyro llama.cpp fork): no percentage or ETA is possible.
+    prompt_total_known: bool = True
     decoded_tokens: int = 0
     ctx_used: int = 0
     ctx_total: int = 0
@@ -389,8 +394,12 @@ def _candidate_from_llama_swap() -> list[LlamaTarget]:
             target = _target_from_argv(
                 argv, origin="llama-swap", model=name, default_port=None
             )
+        proxy = str(item.get("proxy") or "").rstrip("/")
+        if target is not None and proxy.startswith("http"):
+            # The proxy URL wins over --port: a Docker child listens on its
+            # container port (8080) while the host sees the mapped port.
+            target = replace(target, base_url=proxy)
         if target is None:
-            proxy = str(item.get("proxy") or "").rstrip("/")
             if not proxy.startswith("http"):
                 continue
             target = LlamaTarget(
@@ -537,6 +546,9 @@ class LlamaMonitor:
         self._next_discovery = 0.0
         self._failures = 0
         self._prev: _Prev | None = None
+        self._size_task: object = None
+        self._size_total = 0
+        self._size_grows = False
         self._gen_ema = 0.0
         self._prefill_ema = 0.0
         self._live_gen: float | None = None
@@ -589,6 +601,12 @@ class LlamaMonitor:
                     if name.endswith(".gguf"):
                         name = name[: -len(".gguf")]
                     candidate = replace(candidate, model=name)
+            # llama.cpp reports the GGUF name, the gate the llama-swap key, and
+            # _start_pending uses the key: name it the same way, or every
+            # re-select draws a false swap row.
+            gate_model = self._gate_model()
+            if gate_model:
+                candidate = replace(candidate, model=gate_model)
             self._target = candidate
             self._model = candidate.model
             self._note_model(candidate.model)
@@ -644,6 +662,24 @@ class LlamaMonitor:
             record = replace(record, model=self._model)
         self._archive.appendleft(record)
         self._log_dirty = True
+
+    def _gate_model(self) -> str:
+        """The gate's ``loaded_model`` (llama-swap key); "" when no gate.
+
+        Two llama-swap entries can load the same GGUF (MTP and DSpine), so
+        the file name alone does not tell them apart.
+        """
+        if GATE_STATUS_URL.lower() in ("", "off", "0", "none"):
+            return ""
+        now = time.monotonic()
+        if now < self._gate_retry_at:
+            return ""
+        data, error = _http_json(GATE_STATUS_URL, None, timeout=0.3)
+        if error or not isinstance(data, dict):
+            self._gate_retry_at = now + GATE_RETRY_S
+            return ""
+        model = data.get("loaded_model")
+        return model if isinstance(model, str) else ""
 
     def _gate_starts(self) -> list[tuple[float, str]]:
         """(start, kind) of the gate's recent requests; [] when no gate."""
@@ -800,7 +836,12 @@ class LlamaMonitor:
         prefill_done = min(prompt_processed + prompt_cached, prompt_total)
         state = "idle"
         if processing:
-            state = "prefill" if prefill_done < prompt_total else "generate"
+            # Decoding starts only after the whole prompt is read, so the
+            # output counter alone tells the phase. The prompt counters
+            # cannot: the DSpine fork grows n_prompt_tokens batch by batch
+            # while it reads, and during decode it also counts the pending
+            # draft (n-max tokens), so prefill_done never reaches the total.
+            state = "generate" if decoded > 0 else "prefill"
 
         if state == "prefill":
             self._gen_ema = 0.0
@@ -809,6 +850,13 @@ class LlamaMonitor:
 
         prev = self._prev
         task_changed = prev is not None and prev.task != task
+        # Some builds grow `n_prompt_tokens` while they read the prompt, so
+        # the total is not the final size. Seen once per task, kept to its end.
+        if task != self._size_task:
+            self._size_task, self._size_total, self._size_grows = task, prompt_total, False
+        elif state == "prefill" and prompt_total > self._size_total:
+            self._size_grows = True
+        self._size_total = max(self._size_total, prompt_total)
         # Prefill -> generate (or idle -> busy) changes which counter moves;
         # the first sample after the switch only sets a baseline.
         phase_changed = state != self._state and prev is not None
@@ -895,6 +943,7 @@ class LlamaMonitor:
             prompt_processed=prompt_processed,
             prompt_cached=prompt_cached,
             prompt_total=prompt_total,
+            prompt_total_known=not self._size_grows,
             decoded_tokens=decoded,
             ctx_used=ctx_used,
             ctx_total=ctx_total,
@@ -1037,7 +1086,12 @@ class LlamaMonitor:
             output_tokens=max(output, 0),
         )
         self._pending_started = now
+        self._read_seen_at = now
         self._gen_mark = None
+        gate_model = self._gate_model()
+        if gate_model and gate_model != self._model:
+            self._model = gate_model
+            self._note_model(gate_model)
 
     def _update_pending(
         self, now: float, prompt: int, reused: int, output: int, state: str = ""
@@ -1059,6 +1113,16 @@ class LlamaMonitor:
                 pending.tok_s = (output - d0) / (now - t0)
             elif pending.tok_s is None:
                 pending.tok_s = self._live_gen
+            if pending.tok_s is None and output > 0:
+                # A short answer can be over before a second generate poll
+                # (2 s polls, 4 s requests), so no mean exists. Estimate from
+                # the last poll that still saw the prompt being read: decoding
+                # began after it, so this errs low, never high.
+                since = now - self._read_seen_at
+                if since > 0:
+                    pending.tok_s = output / since
+        else:
+            self._read_seen_at = now
         pending.duration_s = round(now - self._pending_started, 1)
 
     def _finish_pending(self) -> None:
@@ -1116,6 +1180,9 @@ def _history_from_metrics(
                 output_tokens=_as_int(item.get("output_tokens")),
                 tok_s=_as_float(item.get("decode_tok_s")),
                 read_s=_ms_to_s(item.get("prompt_ms")),
+                decode_s=_ms_to_s(item.get("decode_ms")),
+                read_tokens=(_as_int(item.get("prompt_read"))
+                             if item.get("prompt_read") is not None else None),
                 duration_s=_as_float(item.get("duration_s")),
             )
         )
@@ -1144,9 +1211,37 @@ def _session_log_path() -> Path | None:
     return Path(base) / "gpuctl" / "requests" / f"{stamp}.log"
 
 
+def new_tokens(record: RequestRecord) -> int:
+    """Tokens the engine read: its own count, else prompt minus cached."""
+    if record.read_tokens is not None:
+        return record.read_tokens
+    return max(0, record.prompt_tokens - record.reused_tokens)
+
+
+def read_rate(record: RequestRecord) -> float | None:
+    """Prompt read speed: tokens read per second of engine read time."""
+    new = new_tokens(record)
+    if not record.read_s or record.read_s <= 0 or new <= 0:
+        return None
+    return new / record.read_s
+
+
+def gap_before(record: RequestRecord, older: RequestRecord | None) -> float | None:
+    """Idle seconds between the end of the older request and this start.
+
+    That is where the agent runs its tools (commands, tests): no model work.
+    """
+    if older is None or older.status == "swap" or not older.at or older.duration_s is None:
+        return None
+    gap = record.at - (older.at + older.duration_s)
+    return gap if gap >= 0 else 0.0
+
+
 def format_session_log(records) -> str:
     """Plain text, oldest first, one line per request, a rule per swap."""
-    lines = ["# gpuctl request log: started status model prompt cached output tok/s read total"]
+    lines = ["# gpuctl request log: started status model prompt cached output "
+             "tok/s read read_tok/s gap total"]
+    previous = None
     for record in records:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record.at))
         if record.status == "swap":
@@ -1155,12 +1250,17 @@ def format_session_log(records) -> str:
         rate = f"{record.tok_s:.1f}" if record.tok_s is not None else "-"
         dur = f"{record.duration_s:.1f}s" if record.duration_s is not None else "-"
         read = f"{record.read_s:.1f}s" if record.read_s is not None else "-"
+        rr = read_rate(record)
+        gap = gap_before(record, previous)
         lines.append(
             f"{stamp} {status_word(record.status):<9} {record.model or '-'} "
             f"prompt={record.prompt_tokens} cached={record.reused_tokens} "
-            f"output={record.output_tokens} tok/s={rate} read={read} total={dur}"
+            f"output={record.output_tokens} tok/s={rate} read={read} "
+            f"read_tok/s={f'{rr:.0f}' if rr is not None else '-'} "
+            f"gap={f'{gap:.1f}s' if gap is not None else '-'} total={dur}"
             + (f" kind={record.kind}" if record.kind else "")
         )
+        previous = record
     return "\n".join(lines) + "\n"
 
 

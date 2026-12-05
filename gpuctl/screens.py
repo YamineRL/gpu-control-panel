@@ -225,3 +225,128 @@ class HwmonMissingApp(App):
             yield Static("GPU Control Panel: no amdgpu GPU found", id="title")
             yield Static(self._message)
             yield Static("\nPress q to quit.")
+
+
+class GateModal(ModalScreen[None]):
+    """Gate lock and audit: who asked for a model, block or unload it."""
+
+    DEFAULT_CSS = """
+    GateModal { align: center middle; }
+    #gate-dialog {
+        width: 100; max-width: 98%; height: auto; max-height: 90%;
+        border: round $accent; background: $panel; padding: 1 2;
+    }
+    #gate-title { text-style: bold; }
+    #gate-events { height: auto; max-height: 20; padding-top: 1; }
+    #gate-msg { height: 1; padding-top: 1; color: $warning; }
+    """
+
+    BINDINGS = [
+        ("escape", "close", "Close"),
+        ("g", "close", "Close"),
+        ("n", "lock_none", "Lock all loads"),
+        ("m", "lock_model", "Lock to loaded model"),
+        ("r", "release", "Release lock"),
+        ("u", "unload", "Unload model"),
+        ("x", "restart_now", "Restart model now"),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._confirm_unload = False
+        self._confirm_restart = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="gate-dialog"):
+            yield Label("Gate: who loads models", id="gate-title")
+            yield Static("", id="gate-state")
+            yield Static("", id="gate-events")
+            yield Label(
+                "n = lock all loads  m = lock to loaded model  r = release\n"
+                "u = unload now (press twice)  x = restart now (press twice)  esc = close",
+                id="gate-help",
+            )
+            yield Label("", id="gate-msg")
+
+    def on_mount(self) -> None:
+        self.refresh_info()
+        self.set_interval(2.0, self.refresh_info)
+
+    def refresh_info(self) -> None:
+        from . import gatelock
+
+        info = gatelock.fetch_gate()
+        lock = info.lock if info.reachable else gatelock.read_lock()
+        lines = [f"Lock file: {gatelock.lock_label(lock)}"]
+        if not info.reachable:
+            lines.append(f"Gate unreachable: {info.error}")
+        else:
+            lines.append(f"Loaded model: {info.loaded_model or 'none'}")
+            if not info.has_events:
+                lines.append("This gate runs old code: restart strata-gate to enforce the lock.")
+        self.query_one("#gate-state", Static).update("\n".join(lines))
+        events = [gatelock.format_event(e) for e in info.events[:15]]
+        self.query_one("#gate-events", Static).update(
+            "\n".join(events) if events else "No swap, load or blocked events recorded."
+        )
+        self._info = info
+
+    def _say(self, text: str) -> None:
+        self.query_one("#gate-msg", Label).update(text)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    def action_lock_none(self) -> None:
+        from . import gatelock
+
+        gatelock.write_lock("none")
+        self._confirm_unload = False
+        self._say("Locked: no client can load or swap a model.")
+        self.refresh_info()
+
+    def action_lock_model(self) -> None:
+        from . import gatelock
+
+        model = getattr(self, "_info", None) and self._info.loaded_model
+        if not model:
+            self._say("No model is loaded: use n to block every load.")
+            return
+        gatelock.write_lock(model)
+        self._confirm_unload = False
+        self._say(f"Locked to {model}.")
+        self.refresh_info()
+
+    def action_release(self) -> None:
+        from . import gatelock
+
+        gatelock.write_lock(None)
+        self._confirm_unload = False
+        self._say("Lock released.")
+        self.refresh_info()
+
+    def action_unload(self) -> None:
+        from . import gatelock
+
+        if not self._confirm_unload:
+            self._confirm_unload = True
+            self._say("This stops the loaded model and any running request. Press u again.")
+            return
+        self._confirm_unload = False
+        error = gatelock.unload_models()
+        self._say(f"Unload failed: {error}" if error else "Unload requested.")
+        self.refresh_info()
+
+    def action_restart_now(self) -> None:
+        from . import gatelock
+
+        self._confirm_unload = False
+        if not self._confirm_restart:
+            self._confirm_restart = True
+            self._say("This cuts any running request, then loads the model again. Press x again.")
+            return
+        self._confirm_restart = False
+        error = gatelock.restart_now()
+        self._say(f"Restart failed: {error}" if error else
+                  f"Restart started (log {gatelock.RESTART_LOG}).")
+        self.refresh_info()
