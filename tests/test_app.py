@@ -1208,6 +1208,9 @@ async def _drive_app(app: GpuCtlApp, hwmon: HwmonSource) -> None:
             assert start == "focus" or saved, start
             hero = grid.query_one("#hero")
             classic = grid.tile("speed-classic")
+            # The classic SPEED tile carries the context fill as well.
+            ctx_line = classic.query_one(".tile-bar").render().plain
+            assert "3,200" in ctx_line and "3%" in ctx_line and "░" in ctx_line, ctx_line
             if start == "focus":
                 assert hero.display and not classic.display
             await pilot.press("t")

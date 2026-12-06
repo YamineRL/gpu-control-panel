@@ -6,6 +6,13 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-06
+
+### Added
+
+- The classic SPEED tile (layout 2) shows the context in use, its size and a
+  fill bar (`ctx 27.2K/128K 21% ████░░`), for Strata and llama.cpp.
+
 ## [1.2.0] - 2026-12-05
 
 ### Added
@@ -173,7 +180,8 @@ development line, with no state files to migrate.
 - `TempPanel`, `FanPanel` and `PowerPanel`, and their `ProgressBar` rules in
   `styles.tcss`.
 
-[Unreleased]: https://github.com/YamineRL/gpu-control-panel/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/YamineRL/gpu-control-panel/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/YamineRL/gpu-control-panel/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/YamineRL/gpu-control-panel/compare/v1.1.42...v1.2.0
 [1.1.42]: https://github.com/YamineRL/gpu-control-panel/compare/v1.1.0...v1.1.42
 [1.1.0]: https://github.com/YamineRL/gpu-control-panel/compare/v1.0.0...v1.1.0

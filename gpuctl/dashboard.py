@@ -169,6 +169,13 @@ class Tile(Vertical):
         height: 3;
         width: 100%;
     }
+    Tile.with-bar Sparkline {
+        height: 2;
+    }
+    Tile .tile-bar {
+        height: 1;
+        width: 100%;
+    }
     Tile .tile-range {
         height: 1;
         width: 100%;
@@ -177,9 +184,13 @@ class Tile(Vertical):
     }
     """
 
-    def __init__(self, title: str, **kwargs) -> None:
+    def __init__(self, title: str, bar: bool = False, **kwargs) -> None:
         super().__init__(**kwargs)
         self.border_title = title
+        self._bar = bar
+        if bar:
+            # One sparkline row becomes a bar line; the tile keeps its height.
+            self.add_class("with-bar")
         self._low: float | None = None
         self._high: float | None = None
 
@@ -187,7 +198,12 @@ class Tile(Vertical):
         yield Static("--", classes="tile-value", markup=False)
         yield Static("", classes="tile-sub", markup=False)
         yield Sparkline()
+        if self._bar:
+            yield Static("", classes="tile-bar", markup=False)
         yield Static("", classes="tile-range", markup=False)
+
+    def line_width(self) -> int:
+        return max(self.content_region.width, 10)
 
     def reset_extremes(self) -> None:
         self._low = None
@@ -209,6 +225,7 @@ class Tile(Vertical):
         range_unit: str = "",
         range_digits: int = 1,
         span: float = SPARK_SPAN,
+        bar: Text | None = None,
     ) -> None:
         if isinstance(value, str):
             value = Text(value, style="bold")
@@ -217,6 +234,8 @@ class Tile(Vertical):
             sub if isinstance(sub, Text) else Text(sub)
         )
         self.query_one(Sparkline).set_series(series, now, span, y_range)
+        if self._bar and bar is not None:
+            self.query_one(".tile-bar", Static).update(bar)
 
         for item in extremes:
             if item is None or not math.isfinite(item):
@@ -461,6 +480,24 @@ class HeroStrip(Horizontal):
         card.paint_card(format_tokens(total), "#5f87af", _fill_bar(100.0, width, "#2f4f6f"), b)
 
 
+def _context_bar(snapshot: InferenceSnapshot, width: int) -> Text:
+    """`ctx 27.2K/128K 21% ████░░░░`: context used, then a fill bar."""
+    line = Text()
+    line.append("ctx ", style="grey62")
+    if not snapshot.ctx_total:
+        line.append("--", style="grey50")
+        return line
+    pct = snapshot.ctx_used / snapshot.ctx_total * 100
+    style = _level_style(pct)
+    line.append(
+        f"{format_tokens(snapshot.ctx_used)}/{format_tokens(snapshot.ctx_total)}",
+        style="bold",
+    )
+    line.append(f" {pct:.0f}% ", style=style)
+    line.append_text(_fill_bar(pct, width - line.cell_len, style))
+    return line
+
+
 class TileGrid(Vertical):
     """Two rows of four tiles: inference on top, hardware below."""
 
@@ -495,7 +532,7 @@ class TileGrid(Vertical):
             # Layout 1 shows FAN here (speed is big, in the hero strip);
             # layout 2 shows the classic SPEED tile instead.
             yield Tile("FAN", id="tile-fan", classes="layout-focus-only")
-            yield Tile("SPEED tok/s", id="tile-speed-classic", classes="layout-classic-only")
+            yield Tile("SPEED tok/s", bar=True, id="tile-speed-classic", classes="layout-classic-only")
             yield Tile("GPU TEMP", id="tile-temp")
             yield Tile("VRAM", id="tile-vram")
             yield Tile("POWER", id="tile-power")
@@ -583,7 +620,8 @@ class TileGrid(Vertical):
         else:
             y_range = (0.0, 1.0)
         session = [y for at, y in points if at >= self._session_started]
-        self.tile("speed-classic").update_tile(
+        tile = self.tile("speed-classic")
+        tile.update_tile(
             value=value,
             sub=sub,
             series=[Series(points, SPEED_LINE, SPEED_FILL)],
@@ -591,6 +629,7 @@ class TileGrid(Vertical):
             now=now,
             extremes=session,
             range_unit=" tok/s",
+            bar=_context_bar(snapshot, tile.line_width()),
         )
 
     def _update_fan(self, window: Sequence[Sample], now: float) -> None:
