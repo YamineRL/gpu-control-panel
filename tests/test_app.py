@@ -1114,8 +1114,9 @@ async def _app_checks() -> None:
         print("no hwmon source on this machine, skipping app checks")
         return
 
-    # The local config autostarts the fan curve, which opens the sudo modal
-    # over everything. Tests want the plain screen.
+    # Launching no longer prompts for sudo even with an autostart config
+    # (covered in test_lazy_sudo_polling.py); tests still use autostart=False
+    # for the plain screen.
     import gpuctl.app as app_module
     from gpuctl.app import PROBE_STATE_FILE, STATE_FILE
     from gpuctl.fancurve import CurveConfig

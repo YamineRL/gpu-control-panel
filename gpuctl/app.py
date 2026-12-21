@@ -12,6 +12,7 @@ manually:
 
 from __future__ import annotations
 
+import asyncio
 import math
 import time
 from collections import deque
@@ -247,6 +248,22 @@ class InferenceUpdated(Message):
         self.snapshot = snapshot
 
 
+class PollUpdated(Message):
+    """One GPU and/or host sample, posted from a poll worker thread.
+
+    GPU and host polls run on separate timers but share this message so
+    the handler can append both kinds and coalesce the repaint that
+    follows them into a single dashboard refresh.
+    """
+
+    def __init__(
+        self, sample: Sample | None = None, host: HostSample | None = None
+    ) -> None:
+        super().__init__()
+        self.sample = sample
+        self.host = host
+
+
 class GpuProcessesScanned(Message):
     """Result of one /proc scan, posted from the scan worker thread."""
 
@@ -315,6 +332,10 @@ class GpuCtlApp(App):
         self.samples: deque[Sample] = deque(maxlen=MAX_SAMPLES)
         self.sudo_password: str | None = None
         self._poll_timer = None
+        self._gpu_poll_busy = False
+        self._host_poll_busy = False
+        self._refresh_pending = False
+        self._refresh_graph_pending = False
         self.timeframe_seconds = self._load_last_timeframe()
         self.probe_interval_ms = self._load_probe_interval()
         self.layout_name = self._load_layout()
@@ -389,8 +410,10 @@ class GpuCtlApp(App):
                 severity="error",
                 timeout=10,
             )
-        if self.curve_config.autostart:
-            self._autostart_curve()
+        # Lazy sudo: launching never prompts for a password, even when a
+        # fan-curve config exists. The fan stays on firmware auto until
+        # the user explicitly toggles the curve or changes a fan option;
+        # _ensure_password then prompts once and caches the password.
         if self.debug_mode:
             self.notify(f"hwmon: {self.hwmon.hwmon_dir}", timeout=5)
         self._poll_once()
@@ -411,19 +434,86 @@ class GpuCtlApp(App):
         self._inference_timer = self.set_interval(interval, self._schedule_inference)
 
     def _poll_once(self) -> None:
+        """Schedule one GPU sample in a worker thread.
+
+        ``read_sample`` may run ``nvidia-smi`` (up to ~1.5 s) on NVIDIA
+        cards, so it must not run on the Textual event loop. The result
+        arrives through ``PollUpdated`` and the repaint is coalesced.
+        """
+        if self._gpu_poll_busy:
+            return
+        self._gpu_poll_busy = True
+        try:
+            self.run_worker(
+                self._gpu_poll_worker, name="gpu-poll", group="poll", thread=True
+            )
+        except Exception:
+            # Worker submission can fail while shutting down; do not
+            # leave the guard set forever.
+            self._gpu_poll_busy = False
+
+    def _gpu_poll_worker(self) -> None:
         try:
             sample = self.hwmon.read_sample()
         except OSError:
-            return
-        self.samples.append(sample)
-        self._refresh_dashboard()
-        self._update_graph()
-        if self.show_processes:
-            self._scan_processes()
+            sample = None
+        self._gpu_poll_busy = False
+        self.post_message(PollUpdated(sample=sample))
 
     def _poll_host(self) -> None:
-        self.host_samples.append(self.host.read())
+        """Schedule one host sample in a worker thread."""
+        if self._host_poll_busy:
+            return
+        self._host_poll_busy = True
+        try:
+            self.run_worker(
+                self._host_poll_worker, name="host-poll", group="poll", thread=True
+            )
+        except Exception:
+            self._host_poll_busy = False
+
+    def _host_poll_worker(self) -> None:
+        try:
+            host = self.host.read()
+        except Exception:
+            host = None
+        self._host_poll_busy = False
+        self.post_message(PollUpdated(host=host))
+
+    def on_poll_updated(self, message: PollUpdated) -> None:
+        if message.sample is not None:
+            self.samples.append(message.sample)
+            if self.show_processes:
+                self._scan_processes()
+        if message.host is not None:
+            self.host_samples.append(message.host)
+        if message.sample is not None or message.host is not None:
+            self._request_refresh(update_graph=message.sample is not None)
+
+    def _request_refresh(self, *, update_graph: bool = False) -> None:
+        """Coalesce repaints arriving in the same event-loop turn.
+
+        GPU, host and inference results are posted as separate messages.
+        A pending flush absorbs later requests (merging the graph flag)
+        instead of repainting the whole dashboard once per source.
+        """
+        if self._refresh_pending:
+            self._refresh_graph_pending = self._refresh_graph_pending or update_graph
+            return
+        self._refresh_pending = True
+        self._refresh_graph_pending = update_graph
+        if not self.call_later(self._flush_refresh):
+            # Not running (or shutting down): paint synchronously instead
+            # of leaving the pending flag stuck.
+            self._flush_refresh()
+
+    def _flush_refresh(self) -> None:
+        self._refresh_pending = False
+        update_graph = self._refresh_graph_pending
+        self._refresh_graph_pending = False
         self._refresh_dashboard()
+        if update_graph:
+            self._update_graph()
 
     def _refresh_dashboard(self) -> None:
         """Paint the tiles, meters and request table from the latest data."""
@@ -561,7 +651,7 @@ class GpuCtlApp(App):
         self._snapshot = snapshot
         if not snapshot.ok and not self._inference_seen:
             # No server yet: the hardware tiles still fill in from hwmon.
-            self._refresh_dashboard()
+            self._request_refresh()
             return
         self._inference_seen = True
         now = time.monotonic()
@@ -570,7 +660,7 @@ class GpuCtlApp(App):
             # previous one's numbers into the tiles.
             grid.start_session(now)
         grid.push_inference(snapshot, now)
-        self._refresh_dashboard()
+        self._request_refresh()
 
     def _apply_inference_visibility(self) -> None:
         try:
@@ -615,7 +705,7 @@ class GpuCtlApp(App):
             self.timeframe_seconds = int(event.button.id.removeprefix("tf-"))
             self._update_graph()
         elif event.button.id and event.button.id.startswith("profile-"):
-            self._select_profile(event.button.id.removeprefix("profile-"))
+            self._select_profile_explicit(event.button.id.removeprefix("profile-"))
         elif event.button.id == "open-log":
             self._copy_log_dir()
         elif event.button.id == "probe-inc":
@@ -881,6 +971,10 @@ class GpuCtlApp(App):
         self,
         cancel_message: str = "Cancelled - sudo password needed to change fan settings.",
     ) -> bool:
+        # Lazy sudo: this is the only prompt site, and callers are only
+        # explicit fan actions (curve toggle, profile change, manual %,
+        # firmware auto). Launching never calls it. A cached password
+        # makes every later fan change prompt-free.
         if self.sudo_password is None:
             password = await self.push_screen_wait(PasswordModal())
             if password is None:
@@ -913,18 +1007,23 @@ class GpuCtlApp(App):
         else:
             await self._start_curve()
 
-    @work
-    async def _autostart_curve(self) -> None:
-        # Ask here so a cancel gives one notice that says what happens next.
-        # Other start failures are reported by _start_curve itself.
-        if await self._ensure_password(
-            "No password, so the fan curve is off and the fan stays on "
-            "firmware auto. Press c to start it."
-        ):
-            await self._start_curve()
-
     def action_cycle_profile(self) -> None:
-        self._select_profile(self.curve_config.next_profile())
+        self._select_profile_explicit(self.curve_config.next_profile())
+
+    @work
+    async def _select_profile_explicit(self, name: str) -> None:
+        """User-initiated profile change: apply it, then prime the password.
+
+        Selecting a profile is a cooling change, so the first one
+        prompts once (via _ensure_password); later changes reuse the
+        cached password. Internal reloads use _select_profile directly
+        and never prompt. If the curve is already running the
+        password is cached from its start, so this is a no-op there.
+        """
+        if name not in self.curve_config.profiles:
+            return
+        self._select_profile(name)
+        await self._ensure_password()
 
     def _select_profile(self, name: str) -> None:
         if name not in self.curve_config.profiles:
@@ -1018,7 +1117,8 @@ class GpuCtlApp(App):
                 )
                 return
             try:
-                sample = self.hwmon.read_sample()
+                # Off the event loop: read_sample may run nvidia-smi.
+                sample = await asyncio.to_thread(self.hwmon.read_sample)
             except OSError:
                 sample = None
             if sample is not None and sample.pwm_enable != 1:

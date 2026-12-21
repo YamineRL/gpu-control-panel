@@ -15,6 +15,7 @@ concerns (discovery + reading only, no writing).
 
 from __future__ import annotations
 
+import asyncio
 import glob
 import os
 import pwd
@@ -152,6 +153,16 @@ class GpuProcessMonitor:
             self._clk_tck = os.sysconf("SC_CLK_TCK")
         except (ValueError, OSError):
             self._clk_tck = 100
+
+    async def scan_async(self, pci_slot: str, dev_index: int = 0) -> list[GpuProcess]:
+        """Scan off the event loop.
+
+        ``scan`` walks /proc and, on NVIDIA cards, runs ``nvidia-smi``
+        subprocesses. The app already calls ``scan`` from a worker
+        thread; async callers use this thread-pool form instead of
+        blocking the Textual event loop.
+        """
+        return await asyncio.to_thread(self.scan, pci_slot, dev_index)
 
     def scan(self, pci_slot: str, dev_index: int = 0) -> list[GpuProcess]:
         now = time.monotonic()

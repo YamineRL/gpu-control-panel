@@ -6,6 +6,7 @@ live in privileged.py, since they need a sudo password.
 
 from __future__ import annotations
 
+import asyncio
 import glob
 import os
 import time
@@ -322,6 +323,17 @@ class HwmonSource:
             sclk_mhz=sclk,
             mclk_mhz=mclk,
         )
+
+    async def read_sample_async(self) -> Sample:
+        """Read one sample off the event loop.
+
+        ``NvidiaHwmonSource.read_sample`` runs ``nvidia-smi`` as a
+        subprocess, and the AMD path reads many sysfs files. Running
+        either in a thread pool keeps the Textual event loop free.
+        The poll timers use worker threads; async callers (the fan
+        curve tick) use this instead of the blocking call.
+        """
+        return await asyncio.to_thread(self.read_sample)
 
     def pct_to_pwm(self, pct: float) -> int:
         pct = max(0.0, min(100.0, pct))

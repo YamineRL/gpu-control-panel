@@ -111,7 +111,9 @@ DEFAULT_PROFILES: dict[str, CurveProfile] = {
 @dataclass
 class CurveConfig:
     active: str = "quiet"
-    # Start the curve when the app opens (asks for the sudo password then).
+    # Retained for config compatibility. Launching no longer starts
+    # the curve or prompts for sudo; the first explicit curve toggle
+    # or fan change prompts once and caches the password.
     autostart: bool = True
     emergency_margin_c: float = 10
     profiles: dict[str, CurveProfile] = field(
