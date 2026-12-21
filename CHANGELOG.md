@@ -6,6 +6,26 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-22
+
+### Added
+
+- **NVIDIA GPU support**: `nvidia-smi`-backed readings when no amdgpu
+  hwmon exists, PCIe link display for eGPU slots, and process
+  attribution via `nvidia-smi`.
+- **NVIDIA fan control**: NVML-backed fan curve, profile, manual %
+  and firmware auto via a root helper.
+- `strata-nemochonk` detection as a Strata engine.
+
+### Changed
+
+- Polling is smoother: GPU and host samples run in worker threads, and
+  GPU, host and inference results coalesce into a single dashboard
+  repaint per tick.
+- The sudo password is lazy: no prompt on launch (even with an
+  autostart fan-curve config). The first explicit fan change prompts
+  once, and the cached password/helper is reused for later changes.
+
 ## [1.2.1] - 2026-12-06
 
 ### Added
