@@ -16,7 +16,7 @@ assets/*.svg
 
 # Local tooling (code graph, agent worktrees); nothing here is needed to run
 .graft/
-graft/
+/graft/
 .claude/
 .fusion/
 .ignore

@@ -119,20 +119,17 @@ class PcieLink:
 
     @property
     def downgraded(self) -> bool:
-        """True when the link is narrower or slower than the card can do.
-
-        PCIe power management drops the link while the card is idle, so this
-        is a fact about the moment, not a fault.
-        """
+        """True when PCIe power management dropped the link below max generation."""
         if self.generation is None or self.max_generation is None:
             return False
-        if self.generation < self.max_generation:
-            return True
-        return bool(
-            self.width is not None
-            and self.max_width is not None
-            and self.width < self.max_width
-        )
+        return self.generation < self.max_generation
+
+    @property
+    def narrow_slot(self) -> bool:
+        """True when running at max generation in a narrower slot (e.g. x4 eGPU)."""
+        if self.width is None or self.max_width is None:
+            return False
+        return not self.downgraded and self.width < self.max_width
 
 
 @dataclass
@@ -169,10 +166,17 @@ class HwmonSource:
                 device_dir = f"{hwmon_path}/../.."
                 device_dir = os.path.normpath(device_dir)
                 return cls(hwmon_path, device_dir)
+        nv = NvidiaHwmonSource.try_discover()
+        if nv is not None:
+            return nv
         raise HwmonNotFoundError(
-            "No amdgpu hwmon device found under /sys/class/drm/card*/device/hwmon/.\n"
-            "This tool only works on a machine with an amdgpu-driven GPU."
+            "No supported GPU found (checked amdgpu hwmon and nvidia-smi)."
         )
+
+    @property
+    def gpu_name(self) -> str:
+        """Human-readable GPU model name when available, else empty string."""
+        return _read_text(f"{self.device_dir}/product_name") or ""
 
     @property
     def pci_slot(self) -> str:
@@ -327,3 +331,126 @@ class HwmonSource:
         if hi == lo:
             return 0.0
         return max(0.0, min(100.0, (pwm - lo) / (hi - lo) * 100))
+
+
+class NvidiaHwmonSource(HwmonSource):
+    """NVIDIA fallback backed by nvidia-smi when no amdgpu hwmon exists."""
+
+    _QUERY = (
+        "temperature.gpu,fan.speed,utilization.gpu,utilization.memory,"
+        "power.draw,memory.used,memory.total,clocks.gr,clocks.mem,"
+        "power.limit,power.min_limit,power.max_limit,pci.bus_id"
+    )
+
+    def __init__(self, device_dir: str, gpu_index: int = 0, name: str = "") -> None:
+        self.hwmon_dir = ""
+        self.device_dir = device_dir
+        self.gpu_index = gpu_index
+        self._gpu_name = name
+        self.limits = self._discover_limits()
+
+    @property
+    def gpu_name(self) -> str:
+        return self._gpu_name or "NVIDIA GPU"
+
+    @classmethod
+    def try_discover(cls) -> "NvidiaHwmonSource | None":
+        import shutil, subprocess
+        if not shutil.which("nvidia-smi"):
+            return None
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=pci.bus_id,name", "--format=csv,noheader"],
+                text=True, timeout=2.0, stderr=subprocess.DEVNULL,
+            ).strip().splitlines()
+        except Exception:
+            return None
+        if not out:
+            return None
+        parts = [p.strip() for p in out[0].split(",", 1)]
+        bus_id = parts[0].lower()
+        name = parts[1] if len(parts) > 1 else ""
+        # nvidia-smi prints 00000000:2e:00.0; sysfs uses 0000:2e:00.0
+        if len(bus_id) == 16 and bus_id.startswith("0000"):
+            bus_id = bus_id[4:]
+        dev_dir = f"/sys/bus/pci/devices/{bus_id}"
+        return cls(dev_dir if os.path.isdir(dev_dir) else "", gpu_index=0, name=name)
+
+    def _query_raw(self) -> list[str] | None:
+        import subprocess
+        try:
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    f"-i", str(self.gpu_index),
+                    f"--query-gpu={self._QUERY}",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True, timeout=1.5, stderr=subprocess.DEVNULL,
+            ).strip()
+        except Exception:
+            return None
+        if not out:
+            return None
+        return [p.strip() for p in out.splitlines()[0].split(",")]
+
+    @staticmethod
+    def _f(val: str) -> float | None:
+        try:
+            return float(val)
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _i(val: str) -> int | None:
+        f = NvidiaHwmonSource._f(val)
+        return round(f) if f is not None else None
+
+    def _discover_limits(self) -> GpuLimits:
+        row = self._query_raw() or []
+        p_cap = self._f(row[9]) if len(row) > 9 else None
+        p_min = self._f(row[10]) if len(row) > 10 else None
+        p_max = self._f(row[11]) if len(row) > 11 else None
+        return GpuLimits(
+            pwm_min=0,
+            pwm_max=255,
+            fan_min=0,
+            fan_max=3500,
+            temp_labels={"temp1": "edge"},
+            temp_crit={"edge": 94.0},
+            temp_emergency={"edge": 100.0},
+            power_cap=p_cap,
+            power_cap_min=p_min,
+            power_cap_max=p_max,
+        )
+
+    @property
+    def card_index(self) -> int:
+        return self.gpu_index
+
+    def read_sample(self) -> Sample:
+        row = self._query_raw()
+        if not row or len(row) < 9:
+            return Sample(t=time.monotonic())
+        fan_pct = self._f(row[1])
+        pwm = round(fan_pct * 255.0 / 100.0) if fan_pct is not None else None
+        vram_used_mib = self._f(row[5])
+        vram_tot_mib = self._f(row[6])
+        return Sample(
+            t=time.monotonic(),
+            edge_c=self._f(row[0]),
+            junction_c=None,
+            mem_c=None,
+            fan_rpm=None,
+            pwm=pwm,
+            pwm_enable=2,
+            gpu_busy_pct=self._i(row[2]),
+            mem_busy_pct=self._i(row[3]),
+            power_w=self._f(row[4]),
+            vram_used=int(vram_used_mib * 1024 * 1024) if vram_used_mib is not None else None,
+            vram_total=int(vram_tot_mib * 1024 * 1024) if vram_tot_mib is not None else None,
+            gtt_used=None,
+            gtt_total=None,
+            sclk_mhz=self._i(row[7]),
+            mclk_mhz=self._i(row[8]),
+        )

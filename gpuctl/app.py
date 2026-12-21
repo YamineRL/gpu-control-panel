@@ -309,6 +309,8 @@ class GpuCtlApp(App):
     def __init__(self, hwmon: HwmonSource, debug: bool = False) -> None:
         super().__init__()
         self.hwmon = hwmon
+        if getattr(hwmon, "gpu_name", ""):
+            self.sub_title = hwmon.gpu_name
         self.debug_mode = debug
         self.samples: deque[Sample] = deque(maxlen=MAX_SAMPLES)
         self.sudo_password: str | None = None
@@ -359,13 +361,19 @@ class GpuCtlApp(App):
             )
         yield Footer()
 
-    NARROW_BELOW = 110
+    NARROW_BELOW = 100
+    MEDIUM_BELOW = 130
     TINY_BELOW = 70
 
     def on_resize(self, event) -> None:
-        """Switch to the one-column phone layout on a narrow terminal."""
+        """Switch to the one-column phone layout on a narrow terminal.
+
+        Between NARROW_BELOW and MEDIUM_BELOW the two columns stay (so the
+        request feed stays on screen) and split the width evenly.
+        """
         width = event.size.width
         self.screen.set_class(width < self.NARROW_BELOW, "narrow")
+        self.screen.set_class(self.NARROW_BELOW <= width < self.MEDIUM_BELOW, "medium")
         self.screen.set_class(width < self.TINY_BELOW, "tiny")
 
     def on_mount(self) -> None:

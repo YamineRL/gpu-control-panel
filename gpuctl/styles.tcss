@@ -56,10 +56,31 @@ Screen {
 }
 
 
+/* Medium terminals (100-129 columns): keep the two columns, so the request
+   feed stays on screen, but split the width evenly and stack the toolbar. */
+Screen.medium #graph-panel {
+    width: 1fr;
+}
+
+Screen.medium #sidebar {
+    width: 1fr;
+    min-width: 0;
+}
+
+Screen.medium #graph-toolbar {
+    height: auto;
+    layout: vertical;
+}
+
+Screen.medium #graph-toolbar ProbeRateBar {
+    width: 100%;
+}
+
 /* Narrow terminals (a phone over ssh): one column, the screen scrolls.
-   The app sets .narrow below 110 columns and .tiny below 70. */
+   The app sets .narrow below 100 columns and .tiny below 70. */
 Screen.narrow {
     overflow-y: auto;
+    scrollbar-size-vertical: 1;
 }
 
 Screen.narrow #body {
@@ -93,13 +114,13 @@ Screen.narrow RequestTable {
 }
 
 Screen.narrow TileGrid {
-    height: 53;
+    height: 46;
 }
 
-/* Phone: the three big cards stack, full width, at the very top. */
+/* Phone: the two big cards stack, full width, at the very top. */
 Screen.narrow HeroStrip {
     layout: vertical;
-    height: 21;
+    height: 14;
 }
 
 Screen.narrow HeroStrip HeroCard {

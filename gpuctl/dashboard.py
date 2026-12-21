@@ -372,19 +372,17 @@ class HeroCard(Vertical):
 
 
 class HeroStrip(Horizontal):
-    """The three numbers that matter most, big: speed, context, prompt."""
+    """The numbers that matter most, big: speed, then context with the prompt."""
 
     DEFAULT_CSS = """
     HeroStrip { height: 7; width: 100%; }
-    HeroStrip HeroCard#tile-speed { width: 4fr; }
-    HeroStrip HeroCard#hero-context { width: 4fr; }
-    HeroStrip HeroCard#hero-prompt { width: 3fr; margin-right: 0; }
+    HeroStrip HeroCard#tile-speed { width: 1fr; }
+    HeroStrip HeroCard#hero-context { width: 1fr; margin-right: 0; }
     """
 
     def compose(self) -> ComposeResult:
         yield HeroCard("SPEED", "tok/s", spark=True, id="tile-speed")
         yield HeroCard("CONTEXT", "used", id="hero-context")
-        yield HeroCard("PROMPT", "", id="hero-prompt")
 
     def update_hero(
         self,
@@ -395,7 +393,6 @@ class HeroStrip(Horizontal):
     ) -> None:
         self._draw_speed(snapshot, decode, session_started, now)
         self._draw_context(snapshot)
-        self._draw_prompt(snapshot)
 
     def _draw_speed(self, snapshot, decode, session_started, now) -> None:
         card = self.query_one("#tile-speed", HeroCard)
@@ -428,56 +425,52 @@ class HeroStrip(Horizontal):
         card.paint_card(f"{value:.1f}" if value is not None else "--", style, a, b)
 
     def _draw_context(self, snapshot) -> None:
-        card = self.query_one("#hero-context", HeroCard)
-        width = card.line_width()
-        if not snapshot.ctx_total:
-            card.paint_card("--", "grey42", _fill_bar(None, width, ""), Text("no server", style="grey50"))
-            return
-        pct = snapshot.ctx_used / snapshot.ctx_total * 100
-        style = _level_style(pct)
-        free = max(snapshot.ctx_total - snapshot.ctx_used, 0)
-        b = Text()
-        b.append(f"{format_tokens(snapshot.ctx_used)} / {format_tokens(snapshot.ctx_total)}", style="bold")
-        b.append(f"   {format_tokens(free)} free", style="grey62")
-        if snapshot.requests:
-            b.append(f"   {snapshot.requests} req", style="grey62")
-        card.paint_card(f"{pct:.0f}%", style, _fill_bar(pct, width, style), b)
+        """Context fill, big; the detail line carries the prompt.
 
-    def _draw_prompt(self, snapshot) -> None:
-        card = self.query_one("#hero-prompt", HeroCard)
+        While a prompt is read, the bar shows the read progress instead.
+        """
+        card = self.query_one("#hero-context", HeroCard)
         width = card.line_width()
         total = snapshot.prompt_total
         rate = snapshot.prefill_tps if snapshot.prefill_tps is not None else snapshot.last_prefill_tps
-        if snapshot.state == "prefill" and total and not snapshot.prompt_total_known:
-            # Size unknown until the read ends: show the count and speed only.
-            b = Text()
-            b.append(f"{format_tokens(snapshot.prompt_processed)} read", style="bold " + PREFILL_COLOR)
-            if rate:
-                b.append(f"   {format_rate(rate)} tok/s", style="grey62")
-            b.append("   size unknown", style="grey50")
-            card.border_title = "PROMPT · reading"
-            card.paint_card("…", PREFILL_COLOR, _fill_bar(None, width, PREFILL_COLOR), b)
-            return
-        if snapshot.state == "prefill" and total:
-            done = min(snapshot.prompt_processed + snapshot.prompt_cached, total)
-            pct = done / total * 100
-            b = Text()
-            b.append(f"{format_tokens(done)} / {format_tokens(total)}", style="bold " + PREFILL_COLOR)
-            if rate:
-                b.append(f"   {format_rate(rate)} tok/s", style="grey62")
-                left = (total - done) / rate
-                b.append(f"   ~{left:.0f}s left", style="grey62")
-            card.border_title = "PROMPT · reading"
-            card.paint_card(f"{pct:.0f}%", PREFILL_COLOR, _fill_bar(pct, width, PREFILL_COLOR), b)
-            return
-        card.border_title = "PROMPT · last"
-        if not total:
-            card.paint_card("--", "grey42", _fill_bar(None, width, ""), Text("no prompt yet", style="grey50"))
-            return
+        reading = snapshot.state == "prefill" and bool(total)
+
         b = Text()
-        b.append("read at ", style="grey62")
-        b.append(f"{format_rate(rate)} tok/s", style="bold " + PREFILL_COLOR)
-        card.paint_card(format_tokens(total), "#5f87af", _fill_bar(100.0, width, "#2f4f6f"), b)
+        if snapshot.ctx_total:
+            pct: float | None = snapshot.ctx_used / snapshot.ctx_total * 100
+            style = _level_style(pct)
+            number = f"{pct:.0f}%"
+            b.append(f"{format_tokens(snapshot.ctx_used)} / {format_tokens(snapshot.ctx_total)}", style="bold")
+        else:
+            pct, style, number = None, "grey42", "--"
+            b.append("no server", style="grey50")
+        bar = _fill_bar(pct, width, style)
+        card.border_title = "CONTEXT"
+
+        b.append("   ")
+        if reading and not snapshot.prompt_total_known:
+            # Size unknown until the read ends: count and speed only.
+            card.border_title = "CONTEXT · reading prompt"
+            b.append(f"reading {format_tokens(snapshot.prompt_processed)}", style="bold " + PREFILL_COLOR)
+            if rate:
+                b.append(f"  {format_rate(rate)} tok/s", style="grey62")
+            bar = _fill_bar(None, width, PREFILL_COLOR)
+        elif reading:
+            done = min(snapshot.prompt_processed + snapshot.prompt_cached, total)
+            read_pct = done / total * 100
+            card.border_title = f"CONTEXT · reading prompt {read_pct:.0f}%"
+            b.append(f"reading {format_tokens(done)} / {format_tokens(total)}", style="bold " + PREFILL_COLOR)
+            if rate:
+                b.append(f"  {format_rate(rate)} tok/s  ~{(total - done) / rate:.0f}s left", style="grey62")
+            bar = _fill_bar(read_pct, width, PREFILL_COLOR)
+        elif total:
+            b.append(f"last prompt {format_tokens(total)}", style="grey62")
+            if rate:
+                b.append(" at ", style="grey62")
+                b.append(f"{format_rate(rate)} tok/s", style=PREFILL_COLOR)
+        else:
+            b.append("no prompt yet", style="grey50")
+        card.paint_card(number, style, bar, b)
 
 
 def _context_bar(snapshot: InferenceSnapshot, width: int) -> Text:
@@ -634,24 +627,56 @@ class TileGrid(Vertical):
 
     def _update_fan(self, window: Sequence[Sample], now: float) -> None:
         latest = window[-1].fan_rpm if window else None
+        pwm = window[-1].pwm if window else None
         value = Text()
-        if latest is None:
-            value.append("--", style="dim")
-        else:
+        if latest is not None:
             value.append(f"{latest:,}", style="bold " + FAN_LINE)
             value.append(" RPM", style="dim")
-        pwm = window[-1].pwm if window else None
-        sub = Text(f"pwm {pwm / 255 * 100:.0f}%" if pwm is not None else "no pwm", style="grey62")
-        points = _series(_pick(window, "fan_rpm"))
-        values = [y for _, y in points]
-        top = max(values) if values else 1.0
+            sub = Text(f"pwm {pwm / 255 * 100:.0f}%" if pwm is not None else "no pwm", style="grey62")
+            points = _series(_pick(window, "fan_rpm"))
+            values = [y for _, y in points]
+            top = max(values) if values else 1.0
+            self.tile("fan").update_tile(
+                value=value,
+                sub=sub,
+                series=[Series(points, FAN_LINE, FAN_FILL)],
+                y_range=(0.0, max(top * 1.15, 1.0)),
+                now=now,
+                extremes=values,
+                range_unit=" RPM",
+                range_digits=0,
+            )
+            return
+
+        if pwm is not None:
+            pct = pwm / 255 * 100
+            value.append(f"{pct:.0f}", style="bold " + FAN_LINE)
+            value.append("%", style="dim")
+            sub = Text("zero-RPM" if pct < 0.5 else "fan speed (no tach)", style="grey62")
+            points = _series(
+                [(s.t, s.pwm / 255 * 100 if s.pwm is not None else None) for s in window]
+            )
+            values = [y for _, y in points]
+            self.tile("fan").update_tile(
+                value=value,
+                sub=sub,
+                series=[Series(points, FAN_LINE, FAN_FILL)],
+                y_range=(0.0, 100.0),
+                now=now,
+                extremes=values,
+                range_unit="%",
+                range_digits=0,
+            )
+            return
+
+        value.append("--", style="dim")
         self.tile("fan").update_tile(
             value=value,
-            sub=sub,
-            series=[Series(points, FAN_LINE, FAN_FILL)],
-            y_range=(0.0, max(top * 1.15, 1.0)),
+            sub=Text("no pwm", style="grey62"),
+            series=[],
+            y_range=(0.0, 1.0),
             now=now,
-            extremes=values,
+            extremes=[],
             range_unit=" RPM",
             range_digits=0,
         )
@@ -672,19 +697,23 @@ class TileGrid(Vertical):
     ) -> None:
         latest = window[-1] if window else Sample(t=now)
         value = Text()
-        for index, (label, key, reading) in enumerate(
-            (
-                ("edge", "edge", latest.edge_c),
-                ("jct", "junction", latest.junction_c),
-                ("mem", "mem", latest.mem_c),
-            )
-        ):
-            if index:
-                value.append("  ")
-            value.append(f"{label} ", style="grey62")
-            value += self._temp_number(reading, limits.temp_crit.get(key))
         if latest.edge_c is None and latest.junction_c is None and latest.mem_c is None:
             value = Text("--", style="dim")
+        elif latest.junction_c is None and latest.mem_c is None:
+            value.append("gpu ", style="grey62")
+            value += self._temp_number(latest.edge_c, limits.temp_crit.get("edge"))
+        else:
+            for index, (label, key, reading) in enumerate(
+                (
+                    ("edge", "edge", latest.edge_c),
+                    ("jct", "junction", latest.junction_c),
+                    ("mem", "mem", latest.mem_c),
+                )
+            ):
+                if index:
+                    value.append("  ")
+                value.append(f"{label} ", style="grey62")
+                value += self._temp_number(reading, limits.temp_crit.get(key))
 
         crit = limits.temp_crit
         sub = Text()
@@ -839,6 +868,8 @@ class TileGrid(Vertical):
             sub.append(f"{bandwidth:,.1f} GB/s one way", style="grey62")
         if link.downgraded:
             sub.append("  ·  idle link", style="grey62")
+        elif link.narrow_slot:
+            sub.append(f"  ·  x{link.width} slot (x{link.max_width} card)", style="grey62")
         if not sub.plain:
             sub = Text("the kernel reports no PCIe link", style="dim")
 

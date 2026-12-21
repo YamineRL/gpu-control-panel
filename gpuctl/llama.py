@@ -216,7 +216,14 @@ def _unwrap_shell(argv: list[str]) -> list[str]:
 
 
 def _is_strata_argv(argv: list[str]) -> bool:
-    """True for Strata's Python server: ``serve/server.py --engine strata``."""
+    """True for a server with Strata's JSON ``/metrics``.
+
+    That is Strata's Python server (``serve/server.py --engine strata``) or the
+    standalone ``strata-nemochonk`` engine, which serves HTTP itself. The
+    engine's name may follow ``cd DIR`` or ``env VAR=..`` in a llama-swap command.
+    """
+    if any(Path(token).name == "strata-nemochonk" for token in argv):
+        return True
     if _arg(argv, "--engine") != "strata":
         return False
     return any(Path(token).name == "server.py" for token in argv)

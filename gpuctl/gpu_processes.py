@@ -280,5 +280,74 @@ class GpuProcessMonitor:
         self._prev_cpu_ticks = new_cpu_ticks
         self._prev_t = now
 
+        if not results:
+            results = self._scan_nvidia(dev_index, now, dt, new_cpu_ticks)
         results.sort(key=lambda p: (p.vram_kib, p.gpu_pct), reverse=True)
         return results
+
+    def _scan_nvidia(
+        self, dev_index: int, now: float, dt: float | None, new_cpu_ticks: dict[int, int]
+    ) -> list[GpuProcess]:
+        import shutil, subprocess
+        if not shutil.which("nvidia-smi"):
+            return []
+        per_pid: dict[int, tuple[int, set[str]]] = {}
+        for query, kind in (
+            ("compute-apps=pid,used_memory", "Compute"),
+            ("graphics-apps=pid,used_memory", "Graphic"),
+        ):
+            try:
+                out = subprocess.check_output(
+                    ["nvidia-smi", f"--query-{query}", "--format=csv,noheader,nounits"],
+                    text=True, timeout=1.5, stderr=subprocess.DEVNULL,
+                ).strip()
+            except Exception:
+                continue
+            for line in out.splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) < 2:
+                    continue
+                try:
+                    pid = int(parts[0])
+                except ValueError:
+                    continue
+                try:
+                    mem_kib = int(float(parts[1]) * 1024)
+                except ValueError:
+                    mem_kib = 0
+                prev_mem, kinds = per_pid.get(pid, (0, set()))
+                kinds.add(kind)
+                per_pid[pid] = (max(prev_mem, mem_kib), kinds)
+        out_rows: list[GpuProcess] = []
+        for pid, (mem_kib, kinds) in per_pid.items():
+            uid = _proc_uid(pid)
+            user = _username_for_uid(uid) if uid is not None else "?"
+            cpu_pct = 0.0
+            ticks = _proc_cpu_ticks(pid)
+            if ticks is not None:
+                new_cpu_ticks[pid] = ticks
+                if dt is not None and pid in self._prev_cpu_ticks:
+                    delta = ticks - self._prev_cpu_ticks[pid]
+                    if delta > 0:
+                        cpu_pct = max(0.0, min(100.0, delta / (dt * self._clk_tck) * 100))
+            if "Compute" in kinds and "Graphic" in kinds:
+                tlabel = "Both G+C"
+            elif "Compute" in kinds:
+                tlabel = "Compute"
+            else:
+                tlabel = "Graphic"
+            out_rows.append(
+                GpuProcess(
+                    pid=pid,
+                    user=user,
+                    dev=dev_index,
+                    type_label=tlabel,
+                    gpu_pct=0.0,
+                    vram_kib=mem_kib,
+                    gtt_kib=0,
+                    cpu_pct=cpu_pct,
+                    host_mem_kib=_proc_rss_kib(pid) or 0,
+                    command=_proc_command(pid),
+                )
+            )
+        return out_rows

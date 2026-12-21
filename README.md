@@ -129,7 +129,7 @@ flat along the bottom of a fixed 120 tok/s ceiling.
 
 | Tile | Value | Context line |
 |------|-------|--------------|
-| `SPEED tok/s` | decode rate now (the last request's rate when idle) | prefill rate, and `reading` while a prompt is processed |
+| `SPEED tok/s` | decode rate now (the last request's rate when idle) | prefill rate, and `reading` while a prompt is processed; a `ctx` line with context used, size and a fill bar |
 | `GPU TEMP` | edge, junction and memory in one line, coloured by distance to each critical limit | the three critical limits |
 | `VRAM` | used / total GB | GTT use, memory clock |
 | `POWER` | watts now | the cap, core clock |

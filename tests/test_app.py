@@ -1196,8 +1196,10 @@ async def _drive_app(app: GpuCtlApp, hwmon: HwmonSource) -> None:
         context = grid.query_one("#hero-context")
         assert context.query_one("Digits").value == "3%", context.query_one("Digits").value
         assert "3,200" in context.query_one(".hero-b").render().plain
-        prompt = grid.query_one("#hero-prompt").query_one(".hero-b").render().plain
-        assert "no prompt yet" in prompt, prompt  # the snapshot carries no prompt
+        # One card carries context and the last prompt: no separate PROMPT card.
+        assert not grid.query("#hero-prompt"), "PROMPT card should be merged into CONTEXT"
+        detail = context.query_one(".hero-b").render().plain
+        assert "no prompt yet" in detail, detail  # the snapshot carries no prompt
 
         # t switches to layout 2 (classic) and back; each shows its own cards.
         saved = None
@@ -1221,6 +1223,22 @@ async def _drive_app(app: GpuCtlApp, hwmon: HwmonSource) -> None:
             await pilot.press("t")
             await pilot.pause()
             assert app.layout_name == start
+
+            if app.layout_name == "focus":
+                # 108x68 (a laptop pane): the request feed must be on
+                # screen without scrolling the page.
+                await pilot.resize_terminal(108, 68)
+                await pilot.pause()
+                feed = app.query_one("#requests").region
+                assert not app.screen.show_vertical_scrollbar, "page scrolls at 108x68"
+                assert feed.height >= 10 and feed.bottom <= 68, feed
+                # Phone width: the stacked hero cards leave no empty rows.
+                await pilot.resize_terminal(90, 60)
+                await pilot.pause()
+                cards = sum(c.outer_size.height for c in hero.query("HeroCard") if c.display)
+                assert hero.outer_size.height == cards, (hero.outer_size, cards)
+                await pilot.resize_terminal(140, 44)
+                await pilot.pause()
         finally:
             if saved is None:
                 app_module.LAYOUT_STATE_FILE.unlink(missing_ok=True)
