@@ -153,6 +153,8 @@ class GpuLimits:
 class HwmonSource:
     """Finds the amdgpu hwmon + device sysfs directories and reads samples."""
 
+    is_nvidia: bool = False
+
     def __init__(self, hwmon_dir: str, device_dir: str) -> None:
         self.hwmon_dir = hwmon_dir
         self.device_dir = device_dir
@@ -342,11 +344,14 @@ class NvidiaHwmonSource(HwmonSource):
         "power.limit,power.min_limit,power.max_limit,pci.bus_id"
     )
 
+    is_nvidia: bool = True
+
     def __init__(self, device_dir: str, gpu_index: int = 0, name: str = "") -> None:
         self.hwmon_dir = ""
         self.device_dir = device_dir
         self.gpu_index = gpu_index
         self._gpu_name = name
+        self._pwm_enable = 2
         self.limits = self._discover_limits()
 
     @property
@@ -443,7 +448,7 @@ class NvidiaHwmonSource(HwmonSource):
             mem_c=None,
             fan_rpm=None,
             pwm=pwm,
-            pwm_enable=2,
+            pwm_enable=self._pwm_enable,
             gpu_busy_pct=self._i(row[2]),
             mem_busy_pct=self._i(row[3]),
             power_w=self._f(row[4]),

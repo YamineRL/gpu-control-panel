@@ -34,7 +34,7 @@ from .graphs import ChartView, Series, Threshold
 from .host import HostSample, HostSource
 from .hwmon import HwmonNotFoundError, HwmonSource, Sample
 from .llama import InferenceSnapshot, LlamaMonitor
-from .privileged import RootFanHelper, sudo_write
+from .privileged import RootFanHelper, sudo_nvidia_fan, sudo_write
 from .screens import GateModal, HwmonMissingApp, PasswordModal, SetSpeedModal
 from .widgets import ProcessPanel
 
@@ -798,6 +798,18 @@ class GpuCtlApp(App):
         await self._set_pwm_enable(1, "Switched to manual")
 
     async def _set_pwm_enable(self, mode: int, description: str) -> bool:
+        if getattr(self.hwmon, "is_nvidia", False):
+            if mode == 2:
+                ok = await self._privileged_nvidia("auto", description)
+                if ok:
+                    self.hwmon._pwm_enable = 2
+                return ok
+            # On NVIDIA NVML, manual mode is entered by setting a fan %.
+            pct = max(30.0, self._current_pct())
+            ok = await self._privileged_nvidia("pct", f"{description} ({round(pct)}%)", pct=round(pct))
+            if ok:
+                self.hwmon._pwm_enable = 1
+            return ok
         return await self._privileged_write(
             self.hwmon.pwm1_enable_path, str(mode), description
         )
@@ -838,10 +850,32 @@ class GpuCtlApp(App):
         await self._set_fan_pct(float(pct))
 
     async def _set_fan_pct(self, pct: float) -> bool:
+        if getattr(self.hwmon, "is_nvidia", False):
+            ok = await self._privileged_nvidia("pct", f"Fan set to {round(pct)}%", pct=round(pct))
+            if ok:
+                self.hwmon._pwm_enable = 1
+            return ok
         pwm_val = self.hwmon.pct_to_pwm(pct)
         return await self._privileged_write(
             self.hwmon.pwm1_path, str(pwm_val), f"Fan set to {round(pct)}%"
         )
+
+    async def _privileged_nvidia(
+        self, action: str, description: str, pct: int | None = None
+    ) -> bool:
+        if not await self._ensure_password():
+            return False
+        result = await sudo_nvidia_fan(
+            self.hwmon.card_index, action, self.sudo_password, pct=pct
+        )
+        if not result.ok:
+            if "password" in (result.message or "").lower():
+                self.sudo_password = None
+            self.notify(f"{description} failed: {result.message}", severity="error", timeout=6)
+            return False
+        self.notify(description, timeout=2)
+        self._poll_once()
+        return True
 
     async def _ensure_password(
         self,
@@ -924,9 +958,16 @@ class GpuCtlApp(App):
             return True
         if not await self._ensure_password():
             return False
-        helper, result = await RootFanHelper.start(
-            self.hwmon.pwm1_enable_path, self.hwmon.pwm1_path, self.sudo_password
-        )
+        if getattr(self.hwmon, "is_nvidia", False):
+            helper, result = await RootFanHelper.start_nvidia(
+                self.hwmon.card_index, self.sudo_password
+            )
+            if helper is not None:
+                self.hwmon._pwm_enable = 1
+        else:
+            helper, result = await RootFanHelper.start(
+                self.hwmon.pwm1_enable_path, self.hwmon.pwm1_path, self.sudo_password
+            )
         if helper is None:
             if "password" in (result.message or "").lower():
                 self.sudo_password = None
@@ -954,6 +995,8 @@ class GpuCtlApp(App):
             self._curve_timer = None
         if helper is not None:
             await helper.stop()
+            if getattr(self.hwmon, "is_nvidia", False):
+                self.hwmon._pwm_enable = 2
         if message:
             self.notify(message, severity=severity, timeout=4 if severity == "information" else 8)
         self._poll_once()

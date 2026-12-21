@@ -184,6 +184,114 @@ done
 """
 
 
+# Root side of the NVIDIA NVML fan-curve loop (no X11 / nvidia-settings needed).
+# Uses libnvidia-ml.so.1 via ctypes: reads 0-255 PWM values on stdin, sets fan
+# speed % via nvmlDeviceSetFanSpeed_v2, and restores firmware auto via
+# nvmlDeviceSetDefaultFanSpeed_v2 on EOF/signal/exit.
+_NVIDIA_FAN_HELPER_PY = r"""
+import ctypes, signal, sys
+
+idx = int(sys.argv[1])
+nvml = ctypes.CDLL("libnvidia-ml.so.1")
+if nvml.nvmlInit_v2() != 0:
+    sys.stderr.write("nvmlInit_v2 failed\n")
+    sys.exit(1)
+
+handle = ctypes.c_void_p()
+if nvml.nvmlDeviceGetHandleByIndex_v2(idx, ctypes.byref(handle)) != 0:
+    nvml.nvmlShutdown()
+    sys.stderr.write("nvmlDeviceGetHandleByIndex_v2 failed\n")
+    sys.exit(1)
+
+nfans = ctypes.c_uint(1)
+try:
+    if nvml.nvmlDeviceGetNumFans(handle, ctypes.byref(nfans)) != 0 or nfans.value < 1:
+        nfans.value = 1
+except AttributeError:
+    nfans.value = 1
+
+def restore_auto():
+    for i in range(nfans.value):
+        try:
+            nvml.nvmlDeviceSetDefaultFanSpeed_v2(handle, i)
+        except Exception:
+            pass
+
+def set_pct(pct):
+    rc = 0
+    for i in range(nfans.value):
+        rc |= nvml.nvmlDeviceSetFanSpeed_v2(handle, i, int(pct))
+    return rc
+
+def _stop(*_a):
+    sys.exit(0)
+
+for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, _stop)
+
+try:
+    if len(sys.argv) >= 3:
+        cmd = sys.argv[2]
+        if cmd == "auto":
+            restore_auto()
+        elif cmd == "pct":
+            pct = max(0, min(100, int(sys.argv[3])))
+            rc = set_pct(pct)
+            if rc != 0:
+                sys.stderr.write(f"nvmlDeviceSetFanSpeed_v2 failed (rc={rc})\n")
+                sys.exit(1)
+        sys.exit(0)
+
+    sys.stdout.write("ready\n")
+    sys.stdout.flush()
+    for line in sys.stdin:
+        s = line.strip()
+        if not s.isdigit():
+            continue
+        v = int(s)
+        if v > 255:
+            continue
+        set_pct(round(v * 100 / 255))
+finally:
+    if len(sys.argv) < 3:
+        restore_auto()
+    nvml.nvmlShutdown()
+"""
+
+
+async def sudo_nvidia_fan(
+    gpu_index: int, action: str, password: str, pct: int | None = None
+) -> SudoWriteResult:
+    """One-shot NVIDIA NVML fan command ('auto' or 'pct') as root."""
+    askpass = _make_askpass_script(password)
+    cmd = ["sudo", "-A", "-k", "python3", "-c", _NVIDIA_FAN_HELPER_PY, str(gpu_index), action]
+    if pct is not None:
+        cmd.append(str(max(0, min(100, round(pct)))))
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            env={**os.environ, "SUDO_ASKPASS": askpass},
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
+    except FileNotFoundError:
+        return SudoWriteResult(False, "sudo or python3 not found on this system.")
+    except asyncio.TimeoutError:
+        return SudoWriteResult(False, "NVIDIA fan command timed out.")
+    finally:
+        for f in (askpass, f"{askpass}.used"):
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+
+    if proc.returncode == 0:
+        return SudoWriteResult(True)
+    return SudoWriteResult(False, _classify_sudo_error(stderr))
+
+
 class RootFanHelper:
     """Long-lived root process that writes pwm1 for the software fan curve."""
 
@@ -212,6 +320,39 @@ class RootFanHelper:
             line = await asyncio.wait_for(proc.stdout.readline(), timeout=15)
         except FileNotFoundError:
             return None, SudoWriteResult(False, "sudo not found on this system.")
+        except asyncio.TimeoutError:
+            proc.stdin.close()
+            return None, SudoWriteResult(False, "Authentication timed out.")
+        finally:
+            for f in (askpass, f"{askpass}.used"):
+                try:
+                    os.unlink(f)
+                except OSError:
+                    pass
+
+        if line.strip() == b"ready":
+            return cls(proc), SudoWriteResult(True)
+        _, stderr = await proc.communicate()
+        return None, SudoWriteResult(False, _classify_sudo_error(stderr))
+
+    @classmethod
+    async def start_nvidia(
+        cls, gpu_index: int, password: str
+    ) -> tuple["RootFanHelper | None", SudoWriteResult]:
+        """Authenticate once and start the NVIDIA NVML fan-curve helper."""
+        askpass = _make_askpass_script(password)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "sudo", "-A", "-k", "python3", "-c", _NVIDIA_FAN_HELPER_PY,
+                str(gpu_index),
+                env={**os.environ, "SUDO_ASKPASS": askpass},
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            line = await asyncio.wait_for(proc.stdout.readline(), timeout=15)
+        except FileNotFoundError:
+            return None, SudoWriteResult(False, "sudo or python3 not found on this system.")
         except asyncio.TimeoutError:
             proc.stdin.close()
             return None, SudoWriteResult(False, "Authentication timed out.")
