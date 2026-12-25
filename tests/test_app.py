@@ -921,7 +921,7 @@ def test_llama_swap_shell_wrapper() -> None:
 
 
 def test_request_rows_stay_on_one_line_at_any_width() -> None:
-    """A narrow panel drops columns instead of wrapping rows."""
+    """Compact rows crop optional columns instead of wrapping rows."""
     from gpuctl.dashboard import RequestTable
     from gpuctl.llama import RequestRecord
     from textual.app import App
@@ -946,10 +946,8 @@ def test_request_rows_stay_on_one_line_at_any_width() -> None:
                 room = table.query_one("#req-head").size.width - 1
                 for line in table.query_one("#req-body", Static).render().plain.splitlines():
                     assert len(line) <= room, (width, len(line), room)
-                if width >= 76:
-                    assert len(table._columns) == len(table.COLUMNS)
-                else:
-                    assert len(table._columns) < len(table.COLUMNS)
+                # Compact rows crop optional columns instead of wrapping.
+                assert len(table.query_one("#req-body", Static).render().plain.splitlines()) == 5
 
     asyncio.run(run())
 
@@ -1156,6 +1154,7 @@ async def _drive_app(app: GpuCtlApp, hwmon: HwmonSource) -> None:
         await pilot.pause()
         graph = app.query_one("#graph")
         assert graph.size.height > 2
+        assert "waiting for samples..." not in graph.render().plain
 
         # The click path that used to block for seconds on a 1h window.
         app.probe_interval_ms = 500
@@ -1176,7 +1175,8 @@ async def _drive_app(app: GpuCtlApp, hwmon: HwmonSource) -> None:
         await pilot.pause()
 
         grid = app.query_one("#tiles")
-        grid.display = True
+        hero = app.query_one("#hero-band")
+        assert not grid.display
         app._apply_inference(
             InferenceSnapshot(
                 ok=True,
@@ -1191,39 +1191,41 @@ async def _drive_app(app: GpuCtlApp, hwmon: HwmonSource) -> None:
             )
         )
         await pilot.pause()
-        speed = grid.tile("speed")
-        assert "41.2" in str(speed.query_one("Digits").value)
-        assert "live" in speed.query_one(".hero-a").render().plain + speed.query_one(".hero-b").render().plain
-        context = grid.query_one("#hero-context")
-        assert context.query_one("Digits").value == "3%", context.query_one("Digits").value
-        assert "3,200" in context.query_one(".hero-b").render().plain
-        # One card carries context and the last prompt: no separate PROMPT card.
-        assert not grid.query("#hero-prompt"), "PROMPT card should be merged into CONTEXT"
-        detail = context.query_one(".hero-b").render().plain
-        assert "no prompt yet" in detail, detail  # the snapshot carries no prompt
+        assert "41.2" in str(hero.query_one("#hero-digits").value)
+        assert "live" in hero.query_one("#hero-decode-detail").render().plain
+        context = hero.query_one("#hero-memory-value").render().plain
+        assert "3,200" in context and "3%" in context, context
 
-        # t switches to layout 2 (classic) and back; each shows its own cards.
+        # t cycles through all four presets and returns to the starting layout.
         saved = None
         if app_module.LAYOUT_STATE_FILE.exists():
             saved = app_module.LAYOUT_STATE_FILE.read_text()
         try:
             start = app.layout_name
             assert start == "focus" or saved, start
-            hero = grid.query_one("#hero")
             classic = grid.tile("speed-classic")
-            # The classic SPEED tile carries the context fill as well.
-            ctx_line = classic.query_one(".tile-bar").render().plain
-            assert "3,200" in ctx_line and "3%" in ctx_line and "░" in ctx_line, ctx_line
+
+            def check_classic_context() -> None:
+                # Hidden tiles are intentionally not repainted; check the
+                # classic card only while that layout is visible.
+                if classic.display:
+                    ctx_line = classic.query_one(".tile-bar").render().plain
+                    assert "3,200" in ctx_line and "3%" in ctx_line and "░" in ctx_line, ctx_line
+
+            check_classic_context()
             if start == "focus":
-                assert hero.display and not classic.display
-            await pilot.press("t")
-            await pilot.pause()
-            assert app.layout_name != start
-            assert hero.display == (app.layout_name == "focus")
-            assert classic.display == (app.layout_name == "classic")
-            await pilot.press("t")
-            await pilot.pause()
-            assert app.layout_name == start
+                assert hero.display and not grid.display and not classic.display
+            names = [name for name, _label in app_module.LAYOUTS]
+            start_index = names.index(start)
+            for offset in range(1, len(names) + 1):
+                await pilot.press("t")
+                await pilot.pause()
+                expected = names[(start_index + offset) % len(names)]
+                assert app.layout_name == expected
+                assert hero.display == (expected in ("focus", "quad"))
+                assert grid.display == (expected not in ("focus", "quad"))
+                assert classic.display == (expected in ("classic", "compact", "thermal"))
+                check_classic_context()
 
             if app.layout_name == "focus":
                 # 108x68 (a laptop pane): the request feed must be on
@@ -1233,11 +1235,15 @@ async def _drive_app(app: GpuCtlApp, hwmon: HwmonSource) -> None:
                 feed = app.query_one("#requests").region
                 assert not app.screen.show_vertical_scrollbar, "page scrolls at 108x68"
                 assert feed.height >= 10 and feed.bottom <= 68, feed
-                # Phone width: the stacked hero cards leave no empty rows.
+                # Phone width: the three compact hero rows replace the wide columns.
                 await pilot.resize_terminal(90, 60)
                 await pilot.pause()
-                cards = sum(c.outer_size.height for c in hero.query("HeroCard") if c.display)
-                assert hero.outer_size.height == cards, (hero.outer_size, cards)
+                compact_rows = [
+                    app.query_one(f"#hero-{zone}-compact")
+                    for zone in ("decode", "memory", "thermal")
+                ]
+                assert all(row.display for row in compact_rows)
+                assert hero.outer_size.height == 4, hero.outer_size
                 await pilot.resize_terminal(140, 44)
                 await pilot.pause()
         finally:

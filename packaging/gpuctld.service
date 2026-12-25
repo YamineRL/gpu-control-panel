@@ -1,0 +1,17 @@
+[Unit]
+Description=GPU Control Panel persistent fan controller
+After=network.target
+
+[Service]
+Type=simple
+User=root
+Group=gpuctl
+ExecStart=/usr/local/bin/gpuctld --config /etc/gpuctl/config.toml
+RuntimeDirectory=gpuctl
+RuntimeDirectoryMode=0770
+UMask=0007
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

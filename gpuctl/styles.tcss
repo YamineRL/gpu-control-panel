@@ -1,183 +1,268 @@
 Screen {
     background: $background;
+    color: $text;
+}
+
+CommandRibbon {
+    height: 1;
+    width: 100%;
+}
+
+HeroBand {
+    display: none;
+}
+Screen.layout-focus HeroBand,
+Screen.layout-quad HeroBand {
+    display: block;
+}
+
+#status-strip {
+    display: none;
+}
+
+Screen.layout-focus .layout-classic-only,
+Screen.layout-quad .layout-classic-only,
+Screen.layout-classic .layout-focus-only,
+Screen.layout-compact .layout-focus-only,
+Screen.layout-thermal .layout-focus-only {
+    display: none;
+}
+
+#tiles {
+    height: 16;
+}
+Screen.layout-focus #tiles,
+Screen.layout-quad #tiles {
+    display: none;
+}
+Screen.layout-classic #tiles {
+    height: 16;
+}
+Screen.layout-compact #tiles,
+Screen.layout-thermal #tiles {
+    height: 8;
+}
+Screen.layout-compact #tiles #tile-cells,
+Screen.layout-thermal #tiles #tile-cells {
+    grid-size: 4 1;
+    grid-rows: 8;
+    height: 8;
 }
 
 #body {
     height: 1fr;
-}
-
-#graph-panel {
-    width: 3fr;
-    padding: 0 1;
-    height: 1fr;
-}
-
-#graph-toolbar {
-    height: 3;
     width: 100%;
 }
-
-#graph-toolbar TimeframeBar {
-    width: 1fr;
-}
-
-#graph-toolbar ProbeRateBar {
-    width: auto;
-}
-
-#graph {
+ChartPanel {
+    width: 62%;
     height: 1fr;
     min-height: 8;
-    border: round $primary;
-    padding: 0 1;
+}
+Screen.layout-quad ChartPanel #chart-header {
+    height: 1;
+}
+Screen.layout-quad ChartPanel #metric-controls,
+Screen.layout-quad ChartPanel #chart-range,
+Screen.layout-quad ChartPanel #graph,
+Screen.layout-quad ChartPanel #chart-legend {
+    display: none;
+}
+Screen.layout-quad ChartPanel #quad-grid {
+    display: block;
+}
+RequestTable {
+    width: 38%;
+    min-width: 0;
+    height: 1fr;
 }
 
-#sidebar {
-    width: 60;
-    min-width: 40;
-    padding: 0 1 0 0;
+RequestTable,
+HostPanel,
+ChartPanel,
+ControlDock,
+Meters {
+    border-title-color: $text-primary;
+}
+
+#bottom-dock {
+    height: 4;
+    width: 100%;
+}
+HostPanel {
+    width: 62%;
+    height: 4;
+}
+ControlDock {
+    width: 38%;
+    height: 4;
+}
+CurvePreview {
+    display: none;
+}
+Screen.layout-thermal #bottom-dock {
+    height: 12;
+}
+Screen.layout-thermal CurvePreview {
+    display: block;
+    width: 1fr;
+    height: 12;
+}
+Screen.layout-thermal HostPanel,
+Screen.layout-thermal ControlDock {
+    display: none;
 }
 
 #process-panel {
     height: 20;
     margin: 0 1 1 1;
+    display: none;
 }
-
-#control-bar {
-    height: auto;
-    border: round $primary-lighten-1;
-    padding: 0 1;
-    margin: 0 1 1 1;
-}
-
-#control-hint {
-    color: $text-muted;
+HintFooter {
     height: 1;
-}
-
-
-/* Medium terminals (100-129 columns): keep the two columns, so the request
-   feed stays on screen, but split the width evenly and stack the toolbar. */
-Screen.medium #graph-panel {
-    width: 1fr;
-}
-
-Screen.medium #sidebar {
-    width: 1fr;
-    min-width: 0;
-}
-
-Screen.medium #graph-toolbar {
-    height: auto;
-    layout: vertical;
-}
-
-Screen.medium #graph-toolbar ProbeRateBar {
     width: 100%;
 }
 
-/* Narrow terminals (a phone over ssh): one column, the screen scrolls.
-   The app sets .narrow below 100 columns and .tiny below 70. */
+HostPanel.alert-warn,
+ControlDock.alert-warn {
+    border: round $warning;
+}
+HostPanel.alert-crit,
+ControlDock.alert-crit {
+    border: round $error;
+}
+CommandRibbon.alert-warn #ribbon-state {
+    color: $warning;
+}
+CommandRibbon.alert-crit #ribbon-state {
+    color: $error;
+}
+
+/* Medium terminals retain the chart/request split, but give both columns
+   balanced width and tighten ribbon buttons. */
+Screen.medium #body {
+    layout: horizontal;
+}
+Screen.medium ChartPanel {
+    width: 55%;
+}
+Screen.medium RequestTable {
+    width: 45%;
+}
+Screen.medium CommandRibbon Button {
+    padding: 0;
+}
+
+/* Narrow terminals stack the zones vertically, flexing to fill tall viewports
+   (no dead bottom gap) while scrolling cleanly on short viewports. */
 Screen.narrow {
     overflow-y: auto;
     scrollbar-size-vertical: 1;
 }
-
+Screen.narrow CommandRibbon .ribbon-layout {
+    display: none;
+}
 Screen.narrow #body {
     layout: vertical;
-    height: auto;
+    height: 1fr;
+    min-height: 20;
 }
-
-Screen.narrow #graph-panel {
+Screen.narrow.layout-quad #body {
+    min-height: 26;
+}
+Screen.narrow ChartPanel {
     width: 100%;
-    height: auto;
-    padding: 0;
+    height: 3fr;
+    min-height: 12;
 }
-
-Screen.narrow #graph {
-    height: 18;
+Screen.narrow.layout-quad ChartPanel {
+    height: 3fr;
+    min-height: 18;
 }
-
-Screen.narrow #sidebar {
-    width: 100%;
-    min-width: 0;
-    height: auto;
-    padding: 0;
-}
-
-Screen.narrow Meters {
-    height: auto;
-}
-
 Screen.narrow RequestTable {
-    height: 18;
+    width: 100%;
+    height: 2fr;
+    min-height: 8;
 }
-
-Screen.narrow TileGrid {
-    height: 46;
-}
-
-/* Phone: the two big cards stack, full width, at the very top. */
-Screen.narrow HeroStrip {
+Screen.narrow #bottom-dock {
+    height: auto;
     layout: vertical;
+}
+Screen.narrow HostPanel,
+Screen.narrow ControlDock {
+    width: 100%;
+    height: 4;
+}
+Screen.narrow HeroBand {
+    height: 4;
+    padding: 0;
+    layout: vertical;
+    border-bottom: solid $border-blurred;
+}
+Screen.narrow HeroBand > Vertical {
+    width: 100%;
+    height: 1;
+    padding: 0 1;
+    margin: 0;
+    border: none;
+}
+Screen.narrow HeroBand #hero-memory,
+Screen.narrow HeroBand #hero-thermal {
+    margin-left: 0;
+}
+Screen.narrow HeroBand > Vertical Static,
+Screen.narrow HeroBand > Vertical Horizontal {
+    display: none;
+}
+Screen.narrow HeroBand > Vertical Static.hero-compact {
+    display: block;
+}
+Screen.narrow #tiles {
+    height: auto;
+}
+Screen.narrow.layout-classic #tiles {
+    height: 28;
+}
+Screen.narrow.layout-classic #tiles #tile-cells {
+    grid-size: 2 4;
+    grid-rows: 7;
+    height: 28;
+}
+Screen.narrow.layout-compact #tiles,
+Screen.narrow.layout-thermal #tiles {
     height: 14;
 }
-
-Screen.narrow HeroStrip HeroCard {
-    width: 100%;
-    margin: 0;
+Screen.narrow.layout-compact #tiles #tile-cells,
+Screen.narrow.layout-thermal #tiles #tile-cells {
+    grid-size: 2 2;
+    grid-rows: 7;
+    height: 14;
 }
-
-Screen.narrow TileGrid #tile-cells {
-    grid-size: 2 4;
-    height: 32;
-}
-
-Screen.narrow #graph-toolbar {
-    height: auto;
-    layout: vertical;
-}
-
-Screen.narrow #graph-toolbar ProbeRateBar {
-    width: 100%;
-}
-
-Screen.narrow #control-hint {
-    height: auto;
-}
-
 Screen.narrow #process-panel {
     margin: 0 0 1 0;
 }
 
-Screen.tiny StatusStrip {
-    padding: 0 1;
+/* Tiny terminals (<70 cols): keep ribbon single-line, stack quad charts 1x4. */
+Screen.tiny CommandRibbon {
+    height: 1;
+    layout: horizontal;
 }
-
-Screen.tiny #graph {
-    height: 14;
-}
-
-/* Layouts (t cycles them). Layout 1 "focus" is the default: big speed,
-   context and prompt cards. Layout 2 "classic" is the 1.0 dashboard. A new
-   layout adds a name to LAYOUTS in app.py and its rules here. */
-Screen.layout-focus .layout-classic-only,
-Screen.layout-classic .layout-focus-only {
+Screen.tiny CommandRibbon #ribbon-clock {
     display: none;
 }
-
-Screen.layout-classic TileGrid {
-    height: 16;
+Screen.tiny.layout-quad #body {
+    min-height: 44;
 }
-
-Screen.layout-classic Meters {
-    height: 6;
+Screen.tiny.layout-quad ChartPanel {
+    height: 36;
+    min-height: 36;
 }
-
-Screen.narrow.layout-classic TileGrid {
-    height: 32;
+Screen.tiny.layout-quad ChartPanel #quad-grid {
+    grid-size: 1 4;
+    grid-gutter: 0 0;
 }
-
-Screen.narrow.layout-classic Meters {
-    height: auto;
+Screen.tiny ChartPanel {
+    min-height: 12;
+}
+Screen.tiny RequestTable {
+    min-height: 8;
 }

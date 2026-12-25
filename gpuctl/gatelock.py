@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .llama import GATE_STATUS_URL, _http_json
+from .config import STATE_DIR
 
 LOCK_FILE = Path(
     os.environ.get("GATE_LOCK_FILE")
@@ -85,15 +86,52 @@ def unload_models(url: str | None = None) -> str | None:
         return str(getattr(exc, "reason", exc))
 
 
-SWAP_CGROUP = Path(
-    os.environ.get("GPUCTL_SWAP_CGROUP")
-    or "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/llama-swap.service"
+def _find_swap_cgroup() -> Path | None:
+    """Find the llama-swap cgroup without hardcoding a user id.
+
+    systemd places it under user.slice/user-<uid>.slice/... for the user that
+    runs llama-swap. Scan user slices, then any app slice with the service
+    name. Returns None when no matching cgroup exists.
+    """
+    root = Path("/sys/fs/cgroup")
+    if not root.is_dir():
+        return None
+    try:
+        for user_slice in root.glob("user.slice/user-*.slice"):
+            for pattern in (
+                "user@*.service/app.slice/llama-swap.service",
+                "user@*.service/app.slice/*llama-swap*.service",
+            ):
+                matches = list(user_slice.glob(pattern))
+                if matches:
+                    return matches[0]
+    except OSError:
+        pass
+    # Fall back to any llama-swap service anywhere under the cgroup tree.
+    try:
+        matches = list(root.glob("**/llama-swap.service"))
+        if matches:
+            return matches[0]
+    except OSError:
+        pass
+    return None
+
+
+# Kept as an optional compatibility value for callers that inspect it.  The
+# actual lookup happens per read so a newly started service is found without
+# restarting gpuctl.  No user-id-specific path is hardcoded.
+SWAP_CGROUP = Path(os.environ["GPUCTL_SWAP_CGROUP"]) if os.environ.get("GPUCTL_SWAP_CGROUP") else None
+
+
+RESTART_SCRIPT = (
+    Path(os.environ["GPUCTL_RESTART_SCRIPT"]).expanduser()
+    if os.environ.get("GPUCTL_RESTART_SCRIPT")
+    else None
 )
-RESTART_SCRIPT = Path(
-    os.environ.get("GPUCTL_RESTART_SCRIPT")
-    or Path.home() / "Documents/AI/models/strata-ops/restart-now.sh"
+RESTART_LOG = Path(
+    os.environ.get("GPUCTL_RESTART_LOG")
+    or str(STATE_DIR / "restart.log")
 )
-RESTART_LOG = Path(os.environ.get("GPUCTL_RESTART_LOG") or "/tmp/gpuctl-restart-now.log")
 
 
 def _kv(path: Path) -> dict[str, int]:
@@ -121,12 +159,19 @@ class EngineRam:
     own: int = 0     # anon bytes (the engine's own memory)
     cache: int = 0   # page cache bytes charged to llama-swap (expert files)
     cap: int = 0     # MemoryMax, 0 = none
+    current: int = 0  # memory.current in bytes
+    present: bool = False
 
 
 def engine_ram(cgroup: Path | None = None, proc: Path = Path("/proc")) -> EngineRam:
     """RAM the model engine holds, from the llama-swap cgroup."""
-    cg = cgroup or SWAP_CGROUP
+    cg = cgroup
+    if cg is None:
+        cg = SWAP_CGROUP or _find_swap_cgroup()
+    if cg is None:
+        return EngineRam()
     stat = _kv(cg / "memory.stat")
+    present = any((cg / name).exists() for name in ("memory.current", "memory.max", "memory.stat"))
     names = []
     try:
         pids = (cg / "cgroup.procs").read_text().split()
@@ -139,8 +184,10 @@ def engine_ram(cgroup: Path | None = None, proc: Path = Path("/proc")) -> Engine
             continue
         if name != "llama-swap" and _kv(proc / pid / "status").get("VmRSS", 0) * 1024 >= 2**28:
             names.append(name)
-    return EngineRam("+".join(names), stat.get("anon", 0), stat.get("file", 0),
-                     _read_int(cg / "memory.max"))
+    return EngineRam(
+        "+".join(names), stat.get("anon", 0), stat.get("file", 0),
+        _read_int(cg / "memory.max"), _read_int(cg / "memory.current"), present,
+    )
 
 
 def restart_now(script: Path | None = None, log: Path | None = None) -> str | None:
@@ -149,6 +196,8 @@ def restart_now(script: Path | None = None, log: Path | None = None) -> str | No
     import subprocess
 
     s = script or RESTART_SCRIPT
+    if s is None:
+        return "GPUCTL_RESTART_SCRIPT is not configured"
     if not os.access(s, os.X_OK):
         return f"{s} not found or not executable"
     with open(log or RESTART_LOG, "w") as out:

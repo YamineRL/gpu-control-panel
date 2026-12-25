@@ -20,7 +20,7 @@ import glob
 import os
 import pwd
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 _UNIT_TO_KIB = {"B": 1 / 1024, "KIB": 1, "MIB": 1024, "GIB": 1024 * 1024}
 
@@ -53,8 +53,8 @@ def _username_for_uid(uid: int) -> str:
         return str(uid)
 
 
-def _proc_uid(pid: int) -> int | None:
-    text = _read_text(f"/proc/{pid}/status")
+def _proc_uid(pid: int, proc_root: str = "/proc") -> int | None:
+    text = _read_text(f"{proc_root}/{pid}/status")
     if not text:
         return None
     for line in text.splitlines():
@@ -68,8 +68,8 @@ def _proc_uid(pid: int) -> int | None:
     return None
 
 
-def _proc_rss_kib(pid: int) -> int | None:
-    text = _read_text(f"/proc/{pid}/status")
+def _proc_rss_kib(pid: int, proc_root: str = "/proc") -> int | None:
+    text = _read_text(f"{proc_root}/{pid}/status")
     if not text:
         return None
     for line in text.splitlines():
@@ -83,9 +83,9 @@ def _proc_rss_kib(pid: int) -> int | None:
     return None
 
 
-def _proc_cpu_ticks(pid: int) -> int | None:
+def _proc_cpu_ticks(pid: int, proc_root: str = "/proc") -> int | None:
     """Sum of utime+stime (in clock ticks) from /proc/<pid>/stat."""
-    text = _read_text(f"/proc/{pid}/stat")
+    text = _read_text(f"{proc_root}/{pid}/stat")
     if not text:
         return None
     # comm (2nd field) is parenthesised and may itself contain ')', so split
@@ -104,10 +104,26 @@ def _proc_cpu_ticks(pid: int) -> int | None:
         return None
 
 
-def _proc_command(pid: int) -> str:
+def _proc_ppid(pid: int, proc_root: str = "/proc") -> int:
+    text = _read_text(f"{proc_root}/{pid}/stat")
+    if not text:
+        return 0
+    try:
+        after_comm = text.rsplit(")", 1)[1]
+    except IndexError:
+        return 0
+    fields = after_comm.split()
+    try:
+        # fields[0] is state; ppid is the next field.
+        return int(fields[1])
+    except (IndexError, ValueError):
+        return 0
+
+
+def _proc_command(pid: int, proc_root: str = "/proc") -> str:
     raw = None
     try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
+        with open(f"{proc_root}/{pid}/cmdline", "rb") as f:
             raw = f.read()
     except OSError:
         raw = None
@@ -115,7 +131,7 @@ def _proc_command(pid: int) -> str:
         parts = [p.decode(errors="replace") for p in raw.split(b"\x00") if p]
         if parts:
             return " ".join(parts)
-    comm = _read_text(f"/proc/{pid}/comm")
+    comm = _read_text(f"{proc_root}/{pid}/comm")
     return comm.strip() if comm else f"pid {pid}"
 
 
@@ -133,6 +149,9 @@ class GpuProcess:
     cpu_pct: float
     host_mem_kib: int
     command: str
+    ppid: int = 0
+    # Instantaneous per-engine percentages from the fdinfo counters.
+    engine_pct: dict[str, float] = field(default_factory=dict)
 
 
 class GpuProcessMonitor:
@@ -238,23 +257,24 @@ class GpuProcessMonitor:
         results: list[GpuProcess] = []
 
         for pid in seen_pids:
-            uid = _proc_uid(pid)
+            uid = _proc_uid(pid, self._proc_root)
             user = _username_for_uid(uid) if uid is not None else "?"
 
             gpu_pct = 0.0
+            engine_pct: dict[str, float] = {}
             if dt is not None and pid in self._prev_engine_ns:
                 # Engines run side by side: the busiest one is the load.
                 # Adding gfx + compute + dma would pass 100% too early.
                 before = self._prev_engine_ns[pid]
-                delta_ns = max(
-                    (ns - before.get(name, ns) for name, ns in engine_ns.get(pid, {}).items()),
-                    default=0,
-                )
-                if delta_ns > 0:
-                    gpu_pct = max(0.0, min(100.0, delta_ns / (dt * 1e9) * 100))
+                for name, ns in engine_ns.get(pid, {}).items():
+                    delta_ns = max(ns - before.get(name, ns), 0)
+                    if delta_ns > 0:
+                        pct = max(0.0, min(100.0, delta_ns / (dt * 1e9) * 100))
+                        engine_pct[name] = pct
+                        gpu_pct = max(gpu_pct, pct)
 
             cpu_pct = 0.0
-            ticks = _proc_cpu_ticks(pid)
+            ticks = _proc_cpu_ticks(pid, self._proc_root)
             if ticks is not None:
                 new_cpu_ticks[pid] = ticks
                 if dt is not None and pid in self._prev_cpu_ticks:
@@ -271,7 +291,7 @@ class GpuProcessMonitor:
             else:
                 type_label = "Graphic"
 
-            rss = _proc_rss_kib(pid)
+            rss = _proc_rss_kib(pid, self._proc_root)
             results.append(
                 GpuProcess(
                     pid=pid,
@@ -283,7 +303,9 @@ class GpuProcessMonitor:
                     gtt_kib=gtt_kib.get(pid, 0),
                     cpu_pct=cpu_pct,
                     host_mem_kib=rss or 0,
-                    command=_proc_command(pid),
+                    command=_proc_command(pid, self._proc_root),
+                    ppid=_proc_ppid(pid, self._proc_root),
+                    engine_pct=engine_pct,
                 )
             )
 
@@ -331,10 +353,10 @@ class GpuProcessMonitor:
                 per_pid[pid] = (max(prev_mem, mem_kib), kinds)
         out_rows: list[GpuProcess] = []
         for pid, (mem_kib, kinds) in per_pid.items():
-            uid = _proc_uid(pid)
+            uid = _proc_uid(pid, self._proc_root)
             user = _username_for_uid(uid) if uid is not None else "?"
             cpu_pct = 0.0
-            ticks = _proc_cpu_ticks(pid)
+            ticks = _proc_cpu_ticks(pid, self._proc_root)
             if ticks is not None:
                 new_cpu_ticks[pid] = ticks
                 if dt is not None and pid in self._prev_cpu_ticks:
@@ -357,8 +379,9 @@ class GpuProcessMonitor:
                     vram_kib=mem_kib,
                     gtt_kib=0,
                     cpu_pct=cpu_pct,
-                    host_mem_kib=_proc_rss_kib(pid) or 0,
-                    command=_proc_command(pid),
+                    host_mem_kib=_proc_rss_kib(pid, self._proc_root) or 0,
+                    command=_proc_command(pid, self._proc_root),
+                    ppid=_proc_ppid(pid, self._proc_root),
                 )
             )
         return out_rows

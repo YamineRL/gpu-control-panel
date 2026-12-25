@@ -1,16 +1,12 @@
 #!/usr/bin/env python3
-"""Entry point for GPU Control Panel.
+"""Compatibility launcher; the installed CLI also supports one-shot commands."""
 
-See README.md, or just run ./run.sh from this directory.
-
-Usage:
-    .venv/bin/python main.py [--debug]
-
---debug shows the discovered hwmon path as a startup toast.
-"""
 import sys
 
-from gpuctl.app import main
+from gpuctl.cli import main
 
 if __name__ == "__main__":
-    main(debug="--debug" in sys.argv)
+    argv = sys.argv[1:]
+    if "--gpu" in argv and argv[-1] == "--gpu":
+        raise SystemExit("--gpu requires an index or PCI-slot substring")
+    main(argv)

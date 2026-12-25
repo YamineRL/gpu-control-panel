@@ -28,8 +28,9 @@ the second under Textual (no shared controlling tty), so the follow-up
 successful, correct-password authentication step. One process, one ticket,
 no cross-process handoff needed.
 
-The password itself is kept in memory only (on the App instance), for the
-lifetime of the process, and is never written to a persistent disk location.
+The password is kept only in the local variable for one authenticated
+operation or helper connection.  It is never cached on the App instance or
+written to a persistent disk location.
 """
 
 from __future__ import annotations
@@ -169,18 +170,67 @@ async def sudo_write(path: str, value: str, password: str) -> SudoWriteResult:
 # app: the kernel closes the pipe in every case) the EXIT trap puts the fan
 # back on firmware auto, so the GPU is never left on a stale manual speed.
 _FAN_HELPER_SCRIPT = r"""
-en="$1"; pwm="$2"
+en="$1"; pwm="$2"; cap="${3:-}"
 trap 'echo 2 > "$en"' EXIT
 trap 'exit 0' HUP INT TERM
 echo 1 > "$en" || exit 1
 echo ready
-while IFS= read -r v; do
-    case "$v" in ''|*[!0-9]*) continue ;; esac
-    [ "$v" -le 255 ] || continue
-    # Nobody drains stderr after startup, so keep it quiet here: a pipe
-    # that fills up would block the loop.
-    echo "$v" > "$pwm" 2>/dev/null
+while IFS= read -r line; do
+    case "$line" in
+        auto)
+            echo 2 > "$en" 2>/dev/null
+            ;;
+        manual)
+            echo 1 > "$en" 2>/dev/null
+            ;;
+        pwm\ *)
+            v="${line#pwm }"
+            case "$v" in ''|*[!0-9]*) continue ;; esac
+            [ "$v" -le 255 ] || continue
+            # Nobody drains stderr after startup, so keep it quiet here: a
+            # pipe that fills up would block the loop.
+            echo "$v" > "$pwm" 2>/dev/null
+            ;;
+        power_cap\ *)
+            v="${line#power_cap }"
+            [ -n "$cap" ] || continue
+            case "$v" in ''|*[!0-9]*) continue ;; esac
+            echo "$v" > "$cap" 2>/dev/null
+            ;;
+    esac
 done
+"""
+
+
+# RDNA3/RDNA4 native fan curve.  Points are sent as validated integer triples;
+# the kernel owns the curve after commit.  EOF deliberately leaves that curve
+# in place so a TUI exit does not change thermal behavior.  Explicit reset
+# restores the default curve and firmware auto.
+_AMD_CURVE_HELPER_SCRIPT = r"""
+curve="$1"; enable="$2"
+echo ready
+while IFS= read -r line; do
+    case "$line" in
+        point\ *)
+            rest="${line#point }"
+            set -- $rest
+            [ "$#" -eq 3 ] || continue
+            case "$1$2$3" in ''|*[!0-9]*) continue ;; esac
+            echo "$1 $2 $3" > "$curve" 2>/dev/null || exit 1
+            ;;
+        commit)
+            echo c > "$curve" 2>/dev/null || exit 1
+            ;;
+        reset)
+            echo r > "$curve" 2>/dev/null
+            echo 2 > "$enable" 2>/dev/null
+            ;;
+        auto)
+            echo 2 > "$enable" 2>/dev/null
+            ;;
+    esac
+done
+# No EXIT trap: native curves survive TUI exit by design.
 """
 
 
@@ -240,18 +290,47 @@ try:
             if rc != 0:
                 sys.stderr.write(f"nvmlDeviceSetFanSpeed_v2 failed (rc={rc})\n")
                 sys.exit(1)
+        elif cmd == "power_cap":
+            microwatts = int(sys.argv[3])
+            if microwatts < 0:
+                sys.exit(2)
+            rc = nvml.nvmlDeviceSetPowerManagementLimit(handle, microwatts // 1000)
+            if rc != 0:
+                sys.stderr.write(f"nvmlDeviceSetPowerManagementLimit failed (rc={rc})\n")
+                sys.exit(1)
         sys.exit(0)
 
     sys.stdout.write("ready\n")
     sys.stdout.flush()
     for line in sys.stdin:
-        s = line.strip()
-        if not s.isdigit():
+        parts = line.split()
+        if not parts:
             continue
-        v = int(s)
-        if v > 255:
+        command = parts[0]
+        if command == "auto":
+            restore_auto()
+        elif command == "manual":
+            # NVML manual mode is entered by setting a fan speed; keep the
+            # current speed until the next pwm command.
             continue
-        set_pct(round(v * 100 / 255))
+        elif command == "pwm" and len(parts) == 2:
+            try:
+                v = int(parts[1])
+            except ValueError:
+                continue
+            if 0 <= v <= 255:
+                set_pct(round(v * 100 / 255))
+        elif command == "power_cap" and len(parts) == 2:
+            try:
+                microwatts = int(parts[1])
+            except ValueError:
+                continue
+            if microwatts < 0:
+                continue
+            try:
+                nvml.nvmlDeviceSetPowerManagementLimit(handle, microwatts // 1000)
+            except (AttributeError, OSError):
+                pass
 finally:
     if len(sys.argv) < 3:
         restore_auto()
@@ -260,13 +339,18 @@ finally:
 
 
 async def sudo_nvidia_fan(
-    gpu_index: int, action: str, password: str, pct: int | None = None
+    gpu_index: int, action: str, password: str, pct: int | None = None,
+    microwatts: int | None = None,
 ) -> SudoWriteResult:
-    """One-shot NVIDIA NVML fan command ('auto' or 'pct') as root."""
+    """One-shot NVIDIA NVML fan or power-cap command as root."""
+    if microwatts is not None and microwatts < 0:
+        return SudoWriteResult(False, "Power cap must be non-negative.")
     askpass = _make_askpass_script(password)
     cmd = ["sudo", "-A", "-k", "python3", "-c", _NVIDIA_FAN_HELPER_PY, str(gpu_index), action]
     if pct is not None:
         cmd.append(str(max(0, min(100, round(pct)))))
+    if microwatts is not None:
+        cmd.append(str(microwatts))
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -293,10 +377,11 @@ async def sudo_nvidia_fan(
 
 
 class RootFanHelper:
-    """Long-lived root process that writes pwm1 for the software fan curve."""
+    """Long-lived root process for software PWM or native AMD curves."""
 
-    def __init__(self, proc: asyncio.subprocess.Process) -> None:
+    def __init__(self, proc: asyncio.subprocess.Process, native_curve: bool = False) -> None:
         self._proc = proc
+        self.native_curve = native_curve
 
     @property
     def alive(self) -> bool:
@@ -304,14 +389,15 @@ class RootFanHelper:
 
     @classmethod
     async def start(
-        cls, enable_path: str, pwm_path: str, password: str
+        cls, enable_path: str, pwm_path: str, password: str,
+        power_cap_path: str | None = None,
     ) -> tuple["RootFanHelper | None", SudoWriteResult]:
         """Authenticate once, switch the fan to manual, return the helper."""
         askpass = _make_askpass_script(password)
         try:
             proc = await asyncio.create_subprocess_exec(
                 "sudo", "-A", "-k", "sh", "-c", _FAN_HELPER_SCRIPT,
-                "gpuctl-fan", enable_path, pwm_path,
+                "gpuctl-fan", enable_path, pwm_path, power_cap_path or "",
                 env={**os.environ, "SUDO_ASKPASS": askpass},
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
@@ -332,6 +418,39 @@ class RootFanHelper:
 
         if line.strip() == b"ready":
             return cls(proc), SudoWriteResult(True)
+        _, stderr = await proc.communicate()
+        return None, SudoWriteResult(False, _classify_sudo_error(stderr))
+
+    @classmethod
+    async def start_amd_curve(
+        cls, curve_path: str, enable_path: str, password: str
+    ) -> tuple["RootFanHelper | None", SudoWriteResult]:
+        """Start the kernel-owned AMD fan-curve helper."""
+        askpass = _make_askpass_script(password)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "sudo", "-A", "-k", "sh", "-c", _AMD_CURVE_HELPER_SCRIPT,
+                "gpuctl-amd-curve", curve_path, enable_path,
+                env={**os.environ, "SUDO_ASKPASS": askpass},
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            line = await asyncio.wait_for(proc.stdout.readline(), timeout=15)
+        except FileNotFoundError:
+            return None, SudoWriteResult(False, "sudo not found on this system.")
+        except asyncio.TimeoutError:
+            proc.stdin.close()
+            return None, SudoWriteResult(False, "Authentication timed out.")
+        finally:
+            for f in (askpass, f"{askpass}.used"):
+                try:
+                    os.unlink(f)
+                except OSError:
+                    pass
+
+        if line.strip() == b"ready":
+            return cls(proc, native_curve=True), SudoWriteResult(True)
         _, stderr = await proc.communicate()
         return None, SudoWriteResult(False, _classify_sudo_error(stderr))
 
@@ -368,18 +487,51 @@ class RootFanHelper:
         _, stderr = await proc.communicate()
         return None, SudoWriteResult(False, _classify_sudo_error(stderr))
 
-    async def write_pwm(self, value: int) -> bool:
+    async def _command(self, command: str) -> bool:
         if not self.alive:
             return False
         try:
-            self._proc.stdin.write(f"{value}\n".encode())
+            self._proc.stdin.write(f"{command}\n".encode())
             await self._proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
             return False
         return True
 
+    async def write_pwm(self, value: int) -> bool:
+        if not 0 <= value <= 255:
+            return False
+        return await self._command(f"pwm {value}")
+
+    async def set_auto(self) -> bool:
+        return await self._command("auto")
+
+    async def set_manual(self) -> bool:
+        return await self._command("manual")
+
+    async def set_power_cap(self, microwatts: int) -> bool:
+        if microwatts < 0:
+            return False
+        return await self._command(f"power_cap {microwatts}")
+
+    async def write_curve(self, points: list[tuple[int, int, int]]) -> bool:
+        """Write AMD ``index temperature pwm`` points and commit them."""
+        if not points:
+            return False
+        for index, temperature, pwm in points:
+            if index < 0 or temperature < 0 or not 0 <= pwm <= 255:
+                return False
+        for index, temperature, pwm in points:
+            if not await self._command(f"point {index} {temperature} {pwm}"):
+                return False
+        return await self._command("commit")
+
+    async def reset_curve(self) -> bool:
+        if not self.native_curve:
+            return False
+        return await self._command("reset")
+
     async def stop(self) -> None:
-        """Close the pipe. The helper restores firmware auto and exits."""
+        """Close the pipe; PWM helpers restore auto, native curves persist."""
         if self._proc.stdin and not self._proc.stdin.is_closing():
             self._proc.stdin.close()
         try:

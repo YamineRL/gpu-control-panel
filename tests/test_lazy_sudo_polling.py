@@ -35,8 +35,10 @@ class FakeHwmon:
     pwm1_enable_path = "/fake/pwm1_enable"
     pci_slot = "0000:00:00.0"
     card_index = 0
-    limits = GpuLimits(pwm_min=0, pwm_max=255, fan_min=0, fan_max=0)
     _link = PcieLink()
+
+    def limits(self) -> GpuLimits:
+        return GpuLimits(pwm_min=0, pwm_max=255, fan_min=0, fan_max=0)
 
     def __init__(self) -> None:
         self.read_threads: list[int] = []
@@ -99,7 +101,7 @@ def test_launch_with_autostart_config_does_not_prompt() -> None:
     asyncio.run(_launch_no_prompt())
 
 
-async def _ensure_password_prompts_once() -> None:
+async def _ensure_password_prompts_for_each_operation() -> None:
     app = _make_app()
     prompts: list[str] = []
 
@@ -111,16 +113,17 @@ async def _ensure_password_prompts_once() -> None:
         await pilot.pause()
         _stop_timers(app)
         app.push_screen_wait = fake_push
-        assert await app._ensure_password() is True
-        assert app.sudo_password == "demo-pw"
+        assert await app._ensure_password() == "demo-pw"
+        assert app.sudo_password is None
         assert prompts == ["PasswordModal"]
-        # Cached: a second explicit fan change must not prompt again.
-        assert await app._ensure_password() is True
-        assert prompts == ["PasswordModal"], prompts
+        # Each explicit operation asks again; no password is retained.
+        assert await app._ensure_password() == "demo-pw"
+        assert prompts == ["PasswordModal", "PasswordModal"], prompts
+        assert app.sudo_password is None
 
 
-def test_ensure_password_prompts_once_then_reuses_cache() -> None:
-    asyncio.run(_ensure_password_prompts_once())
+def test_ensure_password_prompts_for_each_operation() -> None:
+    asyncio.run(_ensure_password_prompts_for_each_operation())
 
 
 async def _ensure_password_cancel() -> None:
@@ -133,7 +136,7 @@ async def _ensure_password_cancel() -> None:
         await pilot.pause()
         _stop_timers(app)
         app.push_screen_wait = fake_push
-        assert await app._ensure_password() is False
+        assert await app._ensure_password() is None
         assert app.sudo_password is None
 
 
@@ -165,17 +168,18 @@ async def _privileged_write_prompts_once() -> None:
             assert await app._privileged_write("/fake/pwm1", "128", "test")
             assert await app._privileged_write("/fake/pwm1", "129", "test")
             await pilot.pause()
+            assert app.sudo_password is None
     finally:
         app_module.sudo_write = original
-    assert prompts == ["PasswordModal"], prompts
+    assert prompts == ["PasswordModal", "PasswordModal"], prompts
     assert writes == [("/fake/pwm1", "128"), ("/fake/pwm1", "129")], writes
 
 
-def test_privileged_write_prompts_once_then_reuses_cache() -> None:
+def test_privileged_write_prompts_for_each_write() -> None:
     asyncio.run(_privileged_write_prompts_once())
 
 
-async def _profile_change_prompts_once() -> None:
+async def _profile_change_prompts_for_each_change() -> None:
     app = _make_app()
     prompts: list[str] = []
 
@@ -190,17 +194,17 @@ async def _profile_change_prompts_once() -> None:
         start = app.curve_config.active
         await pilot.press("p")
         await _wait_until(pilot, lambda: app.curve_config.active != start)
-        assert app.sudo_password == "demo-pw", app.sudo_password
+        assert app.sudo_password is None, app.sudo_password
         assert prompts == ["PasswordModal"], prompts
-        # Second profile change reuses the cached password.
+        # A second profile change prompts again; no password is cached.
         await pilot.press("p")
-        await _wait_until(pilot, lambda: app.sudo_password is not None and prompts.count("PasswordModal") == 1)
-        assert prompts == ["PasswordModal"], prompts
-        assert app.sudo_password == "demo-pw"
+        await _wait_until(pilot, lambda: prompts.count("PasswordModal") == 2)
+        assert prompts == ["PasswordModal", "PasswordModal"], prompts
+        assert app.sudo_password is None
 
 
-def test_profile_change_prompts_once_then_reuses_cache() -> None:
-    asyncio.run(_profile_change_prompts_once())
+def test_profile_change_prompts_for_each_change() -> None:
+    asyncio.run(_profile_change_prompts_for_each_change())
 
 
 async def _polls_run_off_main_thread() -> None:
@@ -304,10 +308,10 @@ def test_async_read_and_scan_helpers_run_off_main_thread() -> None:
 
 if __name__ == "__main__":
     test_launch_with_autostart_config_does_not_prompt()
-    test_ensure_password_prompts_once_then_reuses_cache()
+    test_ensure_password_prompts_for_each_operation()
     test_ensure_password_cancel_keeps_no_cache()
-    test_privileged_write_prompts_once_then_reuses_cache()
-    test_profile_change_prompts_once_then_reuses_cache()
+    test_privileged_write_prompts_for_each_write()
+    test_profile_change_prompts_for_each_change()
     test_gpu_and_host_polls_run_off_main_thread()
     test_gpu_host_and_inference_refresh_coalesce()
     test_async_read_and_scan_helpers_run_off_main_thread()

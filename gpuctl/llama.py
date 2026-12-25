@@ -32,12 +32,14 @@ from a worker thread, never from the UI thread.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import shlex
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from dataclasses import dataclass, replace
@@ -111,6 +113,18 @@ class RequestRecord:
     duration_s: float | None = None
     # The model that served it. For a "swap" divider, the model swapped to.
     model: str = ""
+    # Optional Strata MoE and energy telemetry.  None means the engine did
+    # not report it; zero is a real measurement and must not be confused.
+    moe_hit_rate: float | None = None
+    pcie_share: float | None = None
+    ram_blobs: int | None = None
+    file_blobs: int | None = None
+    file_mb: float | None = None
+    energy_j: float | None = None
+    joules_per_1k: float | None = None
+    tok_s_per_watt: float | None = None
+    client: str = ""
+    session: str = ""
 
 
 @dataclass(slots=True)
@@ -143,29 +157,74 @@ class InferenceSnapshot:
     # True on the first request of a session, so the tiles can start a fresh
     # min/max instead of carrying the previous session's numbers.
     new_session: bool = False
+    # Strata MoE / storage telemetry, when present in its response.
+    moe_hit_rate: float | None = None
+    pcie_share: float | None = None
+    ram_blobs: int | None = None
+    file_blobs: int | None = None
+    file_mb: float | None = None
+    nvme_read_mbps: float | None = None
+    mb_per_token: float | None = None
 
 
 # --------------------------------------------------------------- plumbing
 
 
+# One connection per origin is reused across polls.  The lock makes a
+# connection safe when gate and inference workers poll concurrently.
+_HTTP_CONNECTIONS: dict[tuple[str, str, int], http.client.HTTPConnection] = {}
+_HTTP_LOCK = threading.Lock()
+
+
+def _http_connection(parts: urllib.parse.SplitResult, timeout: float):
+    key = (parts.scheme, parts.hostname or "", parts.port or (443 if parts.scheme == "https" else 80))
+    connection = _HTTP_CONNECTIONS.get(key)
+    if connection is None:
+        connection_type = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        connection = connection_type(parts.hostname, key[2], timeout=timeout)
+        _HTTP_CONNECTIONS[key] = connection
+    else:
+        connection.timeout = timeout
+    return connection
+
+
 def _http_json(url: str, api_key: str | None, timeout: float = HTTP_TIMEOUT):
-    """GET a JSON document. Returns ``(data, error)``; never raises."""
-    request = urllib.request.Request(url, headers={"Accept": "application/json"})
-    if api_key:
-        request.add_header("Authorization", f"Bearer {api_key}")
+    """GET JSON over a persistent connection; return ``(data, error)``."""
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            body = response.read()
-    except urllib.error.HTTPError as exc:
-        return None, f"HTTP {exc.code}"
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        return None, str(getattr(exc, "reason", exc))
-    except ValueError as exc:  # malformed URL
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return None, "unsupported URL"
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        headers = {"Accept": "application/json", "Connection": "keep-alive"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        with _HTTP_LOCK:
+            connection = _http_connection(parts, timeout)
+            for attempt in range(2):
+                try:
+                    connection.request("GET", path, headers=headers)
+                    response = connection.getresponse()
+                    body = response.read()
+                    if response.status >= 400:
+                        return None, f"HTTP {response.status}"
+                    return json.loads(body.decode("utf-8", "replace")), None
+                except (http.client.HTTPException, OSError, TimeoutError) as exc:
+                    # A server can close an idle keep-alive connection.  Reconnect
+                    # once, then report the failure instead of spinning forever.
+                    connection.close()
+                    if attempt == 0:
+                        key = (parts.scheme, parts.hostname or "", parts.port or (443 if parts.scheme == "https" else 80))
+                        _HTTP_CONNECTIONS.pop(key, None)
+                        connection = _http_connection(parts, timeout)
+                        continue
+                    return None, str(exc)
+                except (ValueError, UnicodeDecodeError):
+                    return None, "invalid JSON"
+    except ValueError as exc:
         return None, str(exc)
-    try:
-        return json.loads(body.decode("utf-8", "replace")), None
-    except (ValueError, UnicodeDecodeError):
-        return None, "invalid JSON"
+    return None, "request failed"
 
 
 def _read_key_file(path: str) -> str | None:
@@ -522,6 +581,33 @@ def _as_float(value) -> float | None:
     if number != number or number in (float("inf"), float("-inf")):
         return None
     return number
+
+
+def _metric_value(data: dict, *names: str):
+    """Read a metric from a response or its nested ``moe`` object."""
+    sources = [data]
+    moe = data.get("moe")
+    if isinstance(moe, dict):
+        sources.append(moe)
+    for source in sources:
+        for name in names:
+            if name in source:
+                return source[name]
+    return None
+
+
+def _metric_float(data: dict, *names: str) -> float | None:
+    return _as_float(_metric_value(data, *names))
+
+
+def _metric_int(data: dict, *names: str) -> int | None:
+    value = _metric_value(data, *names)
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 # ------------------------------------------------------------------ monitor
@@ -921,7 +1007,9 @@ class LlamaMonitor:
         # After the rate block above: the running row wants this poll's rate,
         # not the previous poll's.
         if processing and self._pending is not None:
-            self._update_pending(now, prompt_total, prompt_cached, decoded, state)
+            self._update_pending(
+                now, prompt_total, prompt_cached, decoded, state, prompt_processed
+            )
 
         self._prev = _Prev(
             t=now,
@@ -1047,6 +1135,16 @@ class LlamaMonitor:
                 decode = output / (decode_ms / 1000.0) if output and decode_ms else None
             self._last_gen = decode
 
+        # Prefer live values, then the newest request, then engine-wide
+        # values.  Missing fields stay None instead of becoming zero.
+        moe = dict(engine)
+        if recent:
+            moe.update(recent[0])
+        moe.update(live)
+        file_mb = _metric_float(moe, "file_mb")
+        mb_per_token = _metric_float(moe, "mb_per_token", "mb_per_tok")
+        if mb_per_token is None and file_mb is not None and generated > 0:
+            mb_per_token = file_mb / generated
         snapshot = InferenceSnapshot(
             ok=True,
             error=None,
@@ -1069,6 +1167,15 @@ class LlamaMonitor:
             requests=self._requests,
             history=self._strata_history(recent, state, live, prompt_tokens, generated),
             new_session=new_session,
+            moe_hit_rate=_metric_float(moe, "hit_rate"),
+            pcie_share=_metric_float(moe, "pcie_share"),
+            ram_blobs=_metric_int(moe, "ram_blobs"),
+            file_blobs=_metric_int(moe, "file_blobs"),
+            file_mb=file_mb,
+            nvme_read_mbps=_metric_float(
+                moe, "nvme_read_mbps", "nvme_read_rate", "nvme_read_mb_s"
+            ),
+            mb_per_token=mb_per_token,
         )
         self.last_snapshot = snapshot
         return snapshot
@@ -1101,7 +1208,13 @@ class LlamaMonitor:
             self._note_model(gate_model)
 
     def _update_pending(
-        self, now: float, prompt: int, reused: int, output: int, state: str = ""
+        self,
+        now: float,
+        prompt: int,
+        reused: int,
+        output: int,
+        state: str = "",
+        processed: int | None = None,
     ) -> None:
         pending = self._pending
         if pending is None:
@@ -1109,6 +1222,8 @@ class LlamaMonitor:
         pending.prompt_tokens = max(prompt, 0)
         pending.reused_tokens = max(reused, 0)
         pending.output_tokens = max(output, 0)
+        if processed is not None:
+            pending.read_tokens = max(processed, 0)
         # Mean decode rate of the run: tokens since the first generate poll
         # over the time since. The live EMA only shows the last batches.
         if state == "generate":
@@ -1130,6 +1245,7 @@ class LlamaMonitor:
                     pending.tok_s = output / since
         else:
             self._read_seen_at = now
+            pending.read_s = round(now - self._pending_started, 1)
         pending.duration_s = round(now - self._pending_started, 1)
 
     def _finish_pending(self) -> None:
@@ -1191,10 +1307,20 @@ def _history_from_metrics(
                 read_tokens=(_as_int(item.get("prompt_read"))
                              if item.get("prompt_read") is not None else None),
                 duration_s=_as_float(item.get("duration_s")),
+                moe_hit_rate=_metric_float(item, "hit_rate"),
+                pcie_share=_metric_float(item, "pcie_share"),
+                ram_blobs=_metric_int(item, "ram_blobs"),
+                file_blobs=_metric_int(item, "file_blobs"),
+                file_mb=_metric_float(item, "file_mb"),
+                client=str(item.get("client") or ""),
+                session=str(item.get("session") or ""),
             )
         )
     if state != "idle":
         elapsed = _as_float(live.get("elapsed_s")) or 0.0
+        read_s = _ms_to_s(live.get("prompt_ms"))
+        if read_s is None and state == "prefill" and elapsed:
+            read_s = round(elapsed, 1)
         records.insert(
             0,
             RequestRecord(
@@ -1205,7 +1331,21 @@ def _history_from_metrics(
                 output_tokens=output,
                 tok_s=_as_float(live.get("tok_s_mean"))
                 or _as_float(live.get("tok_s")),
+                read_s=read_s,
+                decode_s=_ms_to_s(live.get("decode_ms")),
+                read_tokens=(
+                    _as_int(live.get("prompt_read"))
+                    if live.get("prompt_read") is not None
+                    else None
+                ),
                 duration_s=round(elapsed, 1) if elapsed else None,
+                moe_hit_rate=_metric_float(live, "hit_rate"),
+                pcie_share=_metric_float(live, "pcie_share"),
+                ram_blobs=_metric_int(live, "ram_blobs"),
+                file_blobs=_metric_int(live, "file_blobs"),
+                file_mb=_metric_float(live, "file_mb"),
+                client=str(live.get("client") or ""),
+                session=str(live.get("session") or ""),
             ),
         )
     return tuple(records)

@@ -1,0 +1,3 @@
+# Example gpuctl AMD permissions; review before installing as root.
+ACTION=="add|change", SUBSYSTEM=="hwmon", KERNEL=="hwmon*", ATTR{name}=="amdgpu", DRIVERS=="amdgpu", RUN+="/bin/chgrp -R gpuctl /sys/class/hwmon/%k/", RUN+="/bin/chmod -R g+rX /sys/class/hwmon/%k/", RUN+="/bin/chmod g+w /sys/class/hwmon/%k/pwm1 /sys/class/hwmon/%k/pwm1_enable /sys/class/hwmon/%k/power1_cap"
+ACTION=="add|change", SUBSYSTEM=="drm", KERNEL=="card*", DRIVERS=="amdgpu", GROUP="gpuctl", MODE="0660", RUN+="/bin/chgrp -R gpuctl /sys/class/drm/%k/device/gpu_od", RUN+="/bin/chmod -R g+rwX /sys/class/drm/%k/device/gpu_od"

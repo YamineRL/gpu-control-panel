@@ -46,6 +46,9 @@ class Sample:
     mem_c: float | None = None
 
     fan_rpm: int | None = None
+    # NVML can expose several fans; keep all values, not just fan 0.
+    fan_speed_pct: tuple[int | None, ...] = ()
+    fan_rpms: tuple[int | None, ...] = ()
     pwm: int | None = None
     pwm_enable: int | None = None
 
@@ -61,6 +64,22 @@ class Sample:
 
     sclk_mhz: int | None = None
     mclk_mhz: int | None = None
+
+    # NVML-only telemetry; AMD hwmon leaves these unset.
+    vram_reserved: int | None = None
+    pcie_rx_gbs: float | None = None
+    pcie_tx_gbs: float | None = None
+    throttle_reasons: tuple[str, ...] = ()
+    # AMD binary gpu_metrics fields.  The fixed hwmon files remain the
+    # fallback when a table revision is unknown or malformed.
+    throttle_status: int | None = None
+    indep_throttle_status: int | None = None
+    soc_c: float | None = None
+    apu_power_w: float | None = None
+    gfx_power_w: float | None = None
+    dram_read_mbps: int | None = None
+    dram_write_mbps: int | None = None
+    ttm_pages_limit: int | None = None
 
 
 PCIE_GENERATIONS: tuple[tuple[float, int], ...] = (
@@ -147,6 +166,7 @@ class GpuLimits:
     temp_emergency: dict[str, float] = field(default_factory=dict)
 
     power_cap: float | None = None  # watts
+    power_cap_default: float | None = None  # watts; None means unknown
     power_cap_min: float | None = None
     power_cap_max: float | None = None
 
@@ -159,7 +179,14 @@ class HwmonSource:
     def __init__(self, hwmon_dir: str, device_dir: str) -> None:
         self.hwmon_dir = hwmon_dir
         self.device_dir = device_dir
-        self.limits = self._discover_limits()
+        self._limits = self._discover_limits()
+
+    def limits(self) -> GpuLimits:
+        return self._limits
+
+    def processes(self) -> list:
+        """AMD process attribution is handled by GpuProcessMonitor."""
+        return []
 
     @classmethod
     def discover(cls) -> "HwmonSource":
@@ -189,6 +216,8 @@ class HwmonSource:
         specifically (see gpu_processes.py), in case the machine ever has
         more than one GPU.
         """
+        if not self.device_dir:
+            return ""
         return os.path.basename(os.path.realpath(self.device_dir))
 
     @property
@@ -206,25 +235,33 @@ class HwmonSource:
     def _dev(self, key: str) -> str:
         return f"{self.device_dir}/{key}"
 
-    @property
-    def link(self) -> PcieLink:
-        """The negotiated PCIe link, read once (the files are cheap but static).
-
-        Lazy so a source built without ``__init__`` (the screenshot renderer)
-        still answers.
-        """
-        cached = getattr(self, "_link", None)
-        if cached is not None:
-            return cached
+    def read_link(self) -> PcieLink:
+        """Read the negotiated PCIe link now (current and maximum)."""
         device = getattr(self, "device_dir", "")
-        link = PcieLink(
+        return PcieLink(
             speed_gt=_parse_link_rate(_read_text(f"{device}/current_link_speed")),
             width=_read_int(f"{device}/current_link_width"),
             max_speed_gt=_parse_link_rate(_read_text(f"{device}/max_link_speed")),
             max_width=_read_int(f"{device}/max_link_width"),
         )
-        self._link = link
-        return link
+
+    @property
+    def link(self) -> PcieLink:
+        """The negotiated PCIe link, cached for cheap reads.
+
+        The cache is a presentation convenience; ``read_link`` always hits
+        sysfs so power-management link changes are visible on the next poll.
+        """
+        cached = getattr(self, "_link", None)
+        if cached is not None:
+            return cached
+        self._link = self.read_link()
+        return self._link
+
+    def refresh_link(self) -> PcieLink:
+        """Re-read and cache the PCIe link (called from the poll worker)."""
+        self._link = self.read_link()
+        return self._link
 
     @property
     def pwm1_path(self) -> str:
@@ -233,6 +270,10 @@ class HwmonSource:
     @property
     def pwm1_enable_path(self) -> str:
         return self._hw("pwm1_enable")
+
+    @property
+    def power_cap_path(self) -> str:
+        return self._hw("power1_cap")
 
     def _discover_limits(self) -> GpuLimits:
         pwm_min = _read_int(self._hw("pwm1_min")) or 0
@@ -273,7 +314,7 @@ class HwmonSource:
         )
 
     def _temp_by_label(self, label: str) -> float | None:
-        for n, lbl in self.limits.temp_labels.items():
+        for n, lbl in self.limits().temp_labels.items():
             if lbl == label:
                 raw = _read_int(self._hw(f"{n}_input"))
                 return raw / 1000 if raw is not None else None
@@ -300,6 +341,8 @@ class HwmonSource:
         fan_rpm = _read_int(self._hw("fan1_input"))
 
         power_raw = _read_int(self._hw("power1_average"))
+        if power_raw is None:
+            power_raw = _read_int(self._hw("power1_input"))
         power_w = power_raw / 1_000_000 if power_raw is not None else None
 
         sclk = self._parse_active_clock(_read_text(self._dev("pp_dpm_sclk")))
@@ -337,11 +380,11 @@ class HwmonSource:
 
     def pct_to_pwm(self, pct: float) -> int:
         pct = max(0.0, min(100.0, pct))
-        lo, hi = self.limits.pwm_min, self.limits.pwm_max
+        lo, hi = self.limits().pwm_min, self.limits().pwm_max
         return round(lo + (hi - lo) * pct / 100)
 
     def pwm_to_pct(self, pwm: int) -> float:
-        lo, hi = self.limits.pwm_min, self.limits.pwm_max
+        lo, hi = self.limits().pwm_min, self.limits().pwm_max
         if hi == lo:
             return 0.0
         return max(0.0, min(100.0, (pwm - lo) / (hi - lo) * 100))
@@ -364,34 +407,60 @@ class NvidiaHwmonSource(HwmonSource):
         self.gpu_index = gpu_index
         self._gpu_name = name
         self._pwm_enable = 2
-        self.limits = self._discover_limits()
+        self._limits = self._discover_limits()
 
     @property
     def gpu_name(self) -> str:
         return self._gpu_name or "NVIDIA GPU"
 
     @classmethod
-    def try_discover(cls) -> "NvidiaHwmonSource | None":
-        import shutil, subprocess
+    def discover_all(cls) -> list["NvidiaHwmonSource"]:
+        """Discover every card with one nvidia-smi query.
+
+        This is only the no-NVML fallback.  The normal NVIDIA backend uses
+        persistent ctypes calls and never invokes nvidia-smi per poll.
+        """
+        import csv
+        import shutil
+        import subprocess
         if not shutil.which("nvidia-smi"):
-            return None
+            return []
         try:
-            out = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=pci.bus_id,name", "--format=csv,noheader"],
-                text=True, timeout=2.0, stderr=subprocess.DEVNULL,
-            ).strip().splitlines()
-        except Exception:
-            return None
-        if not out:
-            return None
-        parts = [p.strip() for p in out[0].split(",", 1)]
-        bus_id = parts[0].lower()
-        name = parts[1] if len(parts) > 1 else ""
-        # nvidia-smi prints 00000000:2e:00.0; sysfs uses 0000:2e:00.0
-        if len(bus_id) == 16 and bus_id.startswith("0000"):
-            bus_id = bus_id[4:]
-        dev_dir = f"/sys/bus/pci/devices/{bus_id}"
-        return cls(dev_dir if os.path.isdir(dev_dir) else "", gpu_index=0, name=name)
+            output = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=index,pci.bus_id,name",
+                    "--format=csv,noheader",
+                ],
+                text=True,
+                timeout=2.0,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        sources: list[NvidiaHwmonSource] = []
+        for row in csv.reader(output.splitlines()):
+            if len(row) < 3:
+                continue
+            try:
+                index = int(row[0].strip())
+            except ValueError:
+                continue
+            bus_id = row[1].strip().lower()
+            name = row[2].strip()
+            # nvidia-smi prints 00000000:2e:00.0; sysfs uses 0000:2e:00.0.
+            if len(bus_id) == 16 and bus_id.startswith("0000"):
+                bus_id = bus_id[4:]
+            elif ":" in bus_id and not bus_id.startswith("0000:"):
+                bus_id = f"0000:{bus_id}"
+            dev_dir = f"/sys/bus/pci/devices/{bus_id}"
+            sources.append(cls(dev_dir if os.path.isdir(dev_dir) else "", gpu_index=index, name=name))
+        return sources
+
+    @classmethod
+    def try_discover(cls) -> "NvidiaHwmonSource | None":
+        sources = cls.discover_all()
+        return sources[0] if sources else None
 
     def _query_raw(self) -> list[str] | None:
         import subprocess

@@ -6,6 +6,35 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Multi-vendor and multi-GPU telemetry**: AMD hwmon/binary metrics and
+  NVIDIA NVML backends, GPU discovery/selection, and a Compact preset with
+  one SMI-style line per GPU.
+- **Thermal preset**: a live fan-curve preview with hysteresis, emergency,
+  live-temperature and fan-speed markers.
+- **Optional services**: a Unix-socket daemon/RPC client, CLI entry points,
+  SQLite history, Prometheus export, udev/systemd packaging, and vLLM,
+  Ollama, llama.cpp and Strata inference adapters. The standalone `./run.sh`
+  remains available without a daemon.
+- **Safer process termination**: lowercase `k` retains single-confirm
+  `SIGTERM`, uppercase `K` requires two confirmations, and `Ctrl+K` confirms
+  `SIGKILL`; PID and command verification remains mandatory.
+
+### Changed
+
+- Configuration and state use XDG directories, with non-destructive legacy
+  migration. GPU, host and inference polling stays off the Textual event
+  loop, and persistence/metrics export failures do not stop monitoring.
+- Fan-curve and power-cap changes are transactional when a daemon or native
+  controller is used; failed hardware changes attempt rollback.
+
+### Fixed
+
+- Process-table updates use stable row/column keys and preserve the cursor.
+- Compact polling skips unavailable cards without hiding the other GPUs, and
+  frozen updates do not repaint hidden or frozen tiles.
+
 ## [1.3.0] - 2026-12-22
 
 ### Added
@@ -200,7 +229,7 @@ development line, with no state files to migrate.
 - `TempPanel`, `FanPanel` and `PowerPanel`, and their `ProgressBar` rules in
   `styles.tcss`.
 
-[Unreleased]: https://github.com/YamineRL/gpu-control-panel/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/YamineRL/gpu-control-panel/compare/v1.3.0...HEAD
 [1.2.1]: https://github.com/YamineRL/gpu-control-panel/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/YamineRL/gpu-control-panel/compare/v1.1.42...v1.2.0
 [1.1.42]: https://github.com/YamineRL/gpu-control-panel/compare/v1.1.0...v1.1.42

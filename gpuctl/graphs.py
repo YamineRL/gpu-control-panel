@@ -100,6 +100,11 @@ class Series:
     line: ColorLike
     fill: ColorLike
 
+    def __post_init__(self) -> None:
+        # Keep the fingerprint cheap and make later list mutations unable to
+        # invalidate a rendered frame.  tuple(existing_tuple) is a no-op.
+        object.__setattr__(self, "points", tuple(self.points))
+
 
 @dataclass(frozen=True)
 class Threshold:
@@ -107,6 +112,15 @@ class Threshold:
 
     value: float
     color: ColorLike = "#ef4444"
+
+
+@dataclass(frozen=True)
+class EventMarker:
+    """A labelled vertical event on the chart's time axis."""
+
+    time: float
+    label: str = ""
+    color: ColorLike = "#f5c56b"
 
 
 def _color(value: ColorLike) -> Color:
@@ -183,6 +197,40 @@ class _Palette:
             style = Style(color=fg, bgcolor=bg)
             self._styles[key] = style
         return style
+
+
+_PALETTE_CACHE: dict[tuple, _Palette] = {}
+
+
+def _palette_for(
+    series: Sequence[Series], fade_rows: float, edge_dim: float
+) -> _Palette:
+    """Per-chart palettes are expensive to build (colour parsing, gradients);
+    cache them by colour identity so repeated renders reuse one."""
+    key = (
+        tuple((repr(item.line), repr(item.fill)) for item in series),
+        fade_rows,
+        edge_dim,
+    )
+    palette = _PALETTE_CACHE.get(key)
+    if palette is None:
+        palette = _Palette(series, fade_rows, edge_dim)
+        if len(_PALETTE_CACHE) > 32:
+            _PALETTE_CACHE.clear()
+        _PALETTE_CACHE[key] = palette
+    return palette
+
+
+def _series_key(series: Sequence[Series]) -> tuple:
+    """Fingerprint every point, including intermediate bucket changes.
+
+    A first/last-only key can reuse a stale chart when a sample in the middle
+    of a window changes. Keeping the complete immutable point sequence makes
+    the cache correct while still avoiding a render when the data is idle.
+    """
+    return tuple(
+        (tuple(item.points), repr(item.line), repr(item.fill)) for item in series
+    )
 
 
 # ------------------------------------------------------------------ maths
@@ -277,6 +325,7 @@ def _plot(
     x_range: tuple[float, float],
     y_range: tuple[float, float],
     palette: _Palette,
+    presorted: bool = False,
 ) -> tuple[list[list[str]], list[list[Style | None]], list[list[Color | None]], list[float | None]]:
     """Paint the ridges. Returns glyphs, styles, cell backgrounds and the
     last finite value of each series (for the end labels)."""
@@ -296,7 +345,9 @@ def _plot(
         points = item.points
         # The resampler assumes ascending x. A stray out-of-order point (a
         # clock hiccup, a test fixture) must not blank the whole chart.
-        if any(points[i][0] > points[i + 1][0] for i in range(len(points) - 1)):
+        if not presorted and any(
+            points[i][0] > points[i + 1][0] for i in range(len(points) - 1)
+        ):
             points = sorted(points)
         sampled = _sample_columns(points, columns, x_min, x_max)
         heights: list[int] = []
@@ -386,6 +437,48 @@ def _grid_to_lines(
     return lines
 
 
+def _chart_metrics(
+    series: Sequence[Series],
+    width: int,
+    height: int,
+    x_range: tuple[float, float],
+    y_range: tuple[float, float],
+    *,
+    title: Text | None,
+    y_fmt: Callable[[float], str],
+    x_axis: bool,
+    x_labels: XLabels,
+    gutter: bool,
+    end_labels: bool,
+    snap: bool,
+) -> tuple[int, int, tuple[float, float], list[float], int, int]:
+    """Calculate plot dimensions and the canonical (snapped) x window."""
+    width = max(int(width), 4)
+    height = max(int(height), 1)
+    x_min, x_max = x_range
+    y_min, y_max = y_range
+    reserved = (title is not None) + bool(x_axis) + bool(x_labels)
+    rows = max(height - reserved, 1)
+    ticks: list[float] = []
+    gutter_width = 0
+    if gutter:
+        ticks = nice_ticks(y_min, y_max, max(2, rows // 3 + 1))
+        gutter_width = max((len(y_fmt(value)) for value in ticks), default=1) + 1
+    right_width = 0
+    if end_labels:
+        latest = [
+            next((y for _, y in reversed(item.points) if math.isfinite(y)), None)
+            for item in series
+        ]
+        texts = [y_fmt(value) for value in latest if value is not None]
+        if texts:
+            right_width = max(len(text) for text in texts) + 2
+    columns = max(width - gutter_width - right_width, 2)
+    if snap:
+        x_range = snap_window(x_max, x_max - x_min, columns)
+    return rows, columns, x_range, ticks, gutter_width, right_width
+
+
 def render_chart(
     series: Sequence[Series],
     width: int,
@@ -401,7 +494,10 @@ def render_chart(
     x_axis: bool = True,
     end_labels: bool = False,
     thresholds: Sequence[Threshold] = (),
+    events: Sequence[EventMarker] = (),
     snap: bool = False,
+    presorted: bool = False,
+    glyph_mode: str = "block",
 ) -> Text:
     """Render a chart of exactly ``height`` lines and ``width`` columns.
 
@@ -415,48 +511,45 @@ def render_chart(
     knows that count (the axis and label columns take some of the width),
     and snapping to any other grid would make the history boil again.
     """
+    if glyph_mode not in ("block", "braille", "tty"):
+        raise ValueError(f"unknown glyph mode: {glyph_mode!r}")
     y_fmt = y_fmt or (lambda value: f"{value:.0f}")
-    width = max(int(width), 4)
-    height = max(int(height), 1)
+    rows, columns, x_range, ticks, gutter_width, right_width = _chart_metrics(
+        series, width, height, x_range, y_range,
+        title=title, y_fmt=y_fmt, x_axis=x_axis, x_labels=x_labels,
+        gutter=gutter, end_labels=end_labels, snap=snap,
+    )
     x_min, x_max = x_range
     y_min, y_max = y_range
-
-    reserved = (title is not None) + bool(x_axis) + bool(x_labels)
-    rows = max(height - reserved, 1)
-
-    ticks: list[float] = []
-    gutter_width = 0
-    if gutter:
-        ticks = nice_ticks(y_min, y_max, max(2, rows // 3 + 1))
-        gutter_width = max((len(y_fmt(value)) for value in ticks), default=1) + 1
-
-    # Peek at the latest values to size the right-hand label column.
-    right_width = 0
-    if end_labels:
-        latest = [
-            next((y for _, y in reversed(item.points) if math.isfinite(y)), None)
-            for item in series
-        ]
-        texts = [y_fmt(value) for value in latest if value is not None]
-        if texts:
-            right_width = max(len(text) for text in texts) + 2
-    columns = max(width - gutter_width - right_width, 2)
-    if snap:
-        x_range = snap_window(x_max, x_max - x_min, columns)
-        x_min, x_max = x_range
     if callable(x_labels):
         x_labels = x_labels(x_range, columns)
 
     # Small charts (the tile sparklines) keep a flat edge colour: at two rows
     # the thickness dimming reads as stripes, not as an even line.
-    palette = _Palette(
+    palette = _palette_for(
         series,
         fade_rows=max(2.0, rows * 0.45),
         edge_dim=0.16 if rows >= 6 else 0.0,
     )
     glyphs, styles, backs, last_values = _plot(
-        series, rows, columns, x_range, y_range, palette
+        series, rows, columns, x_range, y_range, palette, presorted=presorted
     )
+
+    # Vertical request/model events are drawn only in empty cells, so they
+    # never erase a measurement curve.  Keep their columns for the axis too.
+    event_columns: dict[int, EventMarker] = {}
+    if x_max > x_min:
+        for event in events:
+            if not x_min <= event.time <= x_max:
+                continue
+            column = round((event.time - x_min) / (x_max - x_min) * (columns - 1))
+            if not 0 <= column < columns:
+                continue
+            event_columns[column] = event
+            for row in range(rows):
+                if glyphs[row][column] == " ":
+                    glyphs[row][column] = "┆"
+                    styles[row][column] = Style(color=_color(event.color))
 
     # Grid lines and thresholds go only where they do not hide a curve edge:
     # empty cells and solid body cells.
@@ -504,6 +597,19 @@ def render_chart(
             )
             end_rows[row] = label
 
+    if glyph_mode == "tty":
+        tty = {
+            "█": "#", "▄": "+", "▁": ".", "▂": ".", "▃": ".",
+            "▅": ".", "▆": ".", "▇": ".", "┈": "-", "╌": "-", "┆": "|",
+        }
+        glyphs = [[tty.get(cell, cell) for cell in row] for row in glyphs]
+    elif glyph_mode == "braille":
+        braille = {
+            " ": " ", "▁": "⣀", "▂": "⣄", "▃": "⣆", "▄": "⣇",
+            "▅": "⣏", "▆": "⣟", "▇": "⣻", "█": "⣿",
+        }
+        glyphs = [[braille.get(cell, cell) for cell in row] for row in glyphs]
+
     out = Text()
     if title is not None:
         out.append_text(title)
@@ -537,6 +643,8 @@ def render_chart(
             position = column_of(value)
             if 0 <= position < columns:
                 axis[position] = "┴"
+        for position in event_columns:
+            axis[position] = "┬"
         if gutter:
             # Unstyled padding: SVG exports squash styled leading spaces.
             out.append(" " * label_width)
@@ -653,8 +761,13 @@ class ChartView(Widget):
         self._gutter = True
         self._end_labels = False
         self._thresholds: tuple[Threshold, ...] = ()
+        self._events: tuple[EventMarker, ...] = ()
+        self._glyph_mode = "block"
         self._empty_text = "waiting for samples..."
         self._has_data = False
+        self._cache_key: tuple | None = None
+        self._cache_text: Text | None = None
+        self._presorted = False
 
     def set_series(
         self,
@@ -669,7 +782,10 @@ class ChartView(Widget):
         gutter: bool = True,
         end_labels: bool = False,
         thresholds: Sequence[Threshold] = (),
+        events: Sequence[EventMarker] = (),
         snap: bool = False,
+        presorted: bool = False,
+        glyph_mode: str = "block",
     ) -> None:
         self._series = list(series)
         self._x_range = x_range
@@ -678,10 +794,13 @@ class ChartView(Widget):
         self._title_right = title_right
         self._x_labels = x_labels if callable(x_labels) else tuple(x_labels)
         self._snap = snap
+        self._presorted = presorted
         self._y_fmt = y_fmt
         self._gutter = gutter
         self._end_labels = end_labels
         self._thresholds = tuple(thresholds)
+        self._events = tuple(events)
+        self._glyph_mode = glyph_mode
         self._has_data = any(item.points for item in self._series)
         self.refresh()
 
@@ -691,7 +810,35 @@ class ChartView(Widget):
             return Text("")
         if not self._has_data:
             return Text(self._empty_text, style=_DIM)
-        return render_chart(
+        # Repeat renders at the same size with the same data (focus changes,
+        # unrelated widget refreshes) must not re-plot the whole chart.
+        # Use the same canonical window as render_chart.  Without this,
+        # snap=True charts re-plot on every tick even when no bucket changed.
+        _, _, cache_x_range, _, _, _ = _chart_metrics(
+            self._series, width, height, self._x_range, self._y_range,
+            title=self._title, y_fmt=self._y_fmt or (lambda value: f"{value:.0f}"),
+            x_axis=True, x_labels=self._x_labels, gutter=self._gutter,
+            end_labels=self._end_labels, snap=self._snap,
+        )
+        key = (
+            width,
+            height,
+            _series_key(self._series),
+            cache_x_range,
+            self._y_range,
+            self._gutter,
+            self._end_labels,
+            self._snap,
+            self._thresholds,
+            self._events,
+            self._glyph_mode,
+            None if callable(self._x_labels) else self._x_labels,
+            None if self._title is None else self._title.plain,
+            None if self._title_right is None else self._title_right.plain,
+        )
+        if key == self._cache_key and self._cache_text is not None:
+            return self._cache_text
+        out = render_chart(
             self._series,
             width,
             height,
@@ -704,8 +851,14 @@ class ChartView(Widget):
             gutter=self._gutter,
             end_labels=self._end_labels,
             thresholds=self._thresholds,
+            events=self._events,
             snap=self._snap,
+            presorted=self._presorted,
+            glyph_mode=self._glyph_mode,
         )
+        self._cache_key = key
+        self._cache_text = out
+        return out
 
 
 class Sparkline(Widget):
@@ -740,6 +893,8 @@ class Sparkline(Widget):
         self._series: list[Series] = []
         self._y_range: tuple[float, float] | None = None
         self._now = 0.0
+        self._cache_key: tuple | None = None
+        self._cache_text: Text | None = None
 
     def update_points(
         self,
@@ -773,7 +928,18 @@ class Sparkline(Widget):
         # Same snapping as the big graph, so the sparkline scrolls instead of
         # being resampled into a boil.
         x_range = snap_window(self._now, self._span, width)
-        return render_sparkline_series(
+        key = (
+            width,
+            height,
+            _series_key(self._series),
+            x_range,
+            self._y_floor,
+            self._y_max,
+            self._y_range,
+        )
+        if key == self._cache_key and self._cache_text is not None:
+            return self._cache_text
+        out = render_sparkline_series(
             self._series,
             width,
             height,
@@ -782,3 +948,6 @@ class Sparkline(Widget):
             y_max=self._y_max,
             y_range=self._y_range,
         )
+        self._cache_key = key
+        self._cache_text = out
+        return out

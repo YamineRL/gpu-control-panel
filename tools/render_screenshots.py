@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import math
+import os
 import random
 import shutil
 import subprocess
@@ -30,11 +31,16 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+# Textual installs a monochrome filter when NO_COLOR is present.  Documentation
+# renders must always use the built-in truecolor theme, regardless of the caller.
+os.environ.pop("NO_COLOR", None)
+os.environ["TEXTUAL_THEME"] = "obsidian"
 
 import gpuctl.app as app_module  # noqa: E402
 import gpuctl.fancurve as fancurve  # noqa: E402
 from gpuctl.app import GpuCtlApp  # noqa: E402
 from gpuctl.dashboard import TileGrid  # noqa: E402
+from gpuctl.dashboard_common import register_dashboard_themes  # noqa: E402
 from gpuctl.fancurve import CurveConfig  # noqa: E402
 from gpuctl.gpu_processes import GpuProcess  # noqa: E402
 from gpuctl.host import HostSample  # noqa: E402
@@ -64,7 +70,7 @@ class DemoHwmon:
     device_dir = Path("/sys/class/drm/card0/device")
     pci_slot = "0000:03:00.0"
     _link = PcieLink(speed_gt=16.0, width=16, max_speed_gt=16.0, max_width=16)
-    limits = GpuLimits(
+    _limits = GpuLimits(
         pwm_min=0,
         pwm_max=255,
         fan_min=0,
@@ -75,6 +81,9 @@ class DemoHwmon:
         power_cap_min=100.0,
         power_cap_max=340.0,
     )
+
+    def limits(self) -> GpuLimits:
+        return self._limits
 
     def read_sample(self) -> Sample:  # pragma: no cover - polls are disabled
         raise RuntimeError("the screenshot renderer has no sensor backend")
@@ -97,9 +106,11 @@ def _sample(t: float, edge: float, junction: float, mem: float, pct: float) -> S
         t=t,
         edge_c=round(edge, 1),
         junction_c=round(junction, 1),
-        mem_c=round(mem, 1),
-        fan_rpm=round(540 + pct * 21.4),
-        pwm=round(pct * 255 / 100),
+                mem_c=round(mem, 1),
+                fan_rpm=round(540 + pct * 21.4),
+                pwm=round(pct * 255 / 100),
+                pcie_rx_gbs=16.0,
+                pcie_tx_gbs=16.0,
         pwm_enable=1,
         gpu_busy_pct=99,
         mem_busy_pct=round(18 + pct * 0.55),
@@ -136,6 +147,9 @@ def _host(now: float, count: int = 240, step: float = 0.5) -> list[HostSample]:
                 ram_total=int(32.0 * GIB),
                 swap_used=int(1.2 * GIB),
                 swap_total=int(8.0 * GIB),
+                memory_psi10=0.0,
+                memory_full_psi10=0.0,
+                memory_full_psi60=0.0,
                 disk_read_bps=(12.0 + 240.0 * abs(math.sin(frac * 9.0))) * 1024**2,
                 disk_write_bps=(3.0 + 40.0 * abs(math.cos(frac * 7.0))) * 1024**2,
             )
@@ -310,7 +324,7 @@ def _processes() -> list[GpuProcess]:
 
 def _prepare(app: GpuCtlApp) -> None:
     """Freeze timers and stop the app from touching the user's state files."""
-    for timer in (app._poll_timer, app._inference_timer):
+    for timer in (app._poll_timer, app._host_timer, app._inference_timer, app._curve_timer):
         if timer is not None:
             timer.stop()
 
@@ -338,7 +352,9 @@ def _new_app() -> GpuCtlApp:
     app_module.save_config = lambda config: None  # type: ignore[assignment]
     fancurve.save_config = app_module.save_config  # type: ignore[assignment]
     app = GpuCtlApp(DemoHwmon())  # type: ignore[arg-type]
+    app.theme = "obsidian"
     app._poll_once = lambda: None  # type: ignore[method-assign]
+    app._poll_host = lambda: None  # type: ignore[method-assign]
     app._schedule_inference = lambda: None  # type: ignore[method-assign]
     app._scan_processes = lambda: None  # type: ignore[method-assign]
     return app
@@ -386,6 +402,43 @@ async def _render_processes() -> None:
         _save("processes", app)
 
 
+async def _render_compact() -> None:
+    app = _new_app()
+    async with app.run_test(size=SCREEN) as pilot:
+        _prepare(app)
+        _fill(app)
+        now = time.monotonic()
+        app._compact_rows = [
+            {
+                "name": "GPU0",
+                "pci_slot": "0000:03:00.0",
+                "sample": _sample(now, 55.0, 64.0, 53.0, 52.0),
+                "fan_pct": 52.0,
+            },
+            {
+                "name": "GPU1",
+                "pci_slot": "0000:04:00.0",
+                "sample": _sample(now, 61.0, 70.0, 58.0, 35.0),
+                "fan_pct": 35.0,
+            },
+        ]
+        app.layout_name = "compact"
+        await pilot.pause()
+        await pilot.pause()
+        _save("compact", app)
+
+
+async def _render_thermal() -> None:
+    app = _new_app()
+    async with app.run_test(size=SCREEN) as pilot:
+        _prepare(app)
+        _fill(app)
+        app.layout_name = "thermal"
+        await pilot.pause()
+        await pilot.pause()
+        _save("thermal", app)
+
+
 class TilesOnly(App[None]):
     """Just the tile grid, for a legible close-up."""
 
@@ -395,8 +448,21 @@ class TilesOnly(App[None]):
         yield TileGrid()
 
 
+async def _render_quad() -> None:
+    app = _new_app()
+    async with app.run_test(size=SCREEN) as pilot:
+        _prepare(app)
+        _fill(app)
+        app.layout_name = "quad"
+        await pilot.pause()
+        await pilot.pause()
+        _save("quad", app)
+
+
 async def _render_tiles() -> None:
     app = TilesOnly()
+    register_dashboard_themes(app)
+    app.theme = "obsidian"
     async with app.run_test(size=TILES) as pilot:
         now = time.monotonic()
         grid = app.query_one(TileGrid)
@@ -405,7 +471,7 @@ async def _render_tiles() -> None:
         grid.update_tiles(
             samples=_history(now),
             hosts=_host(now),
-            limits=DemoHwmon.limits,
+            limits=DemoHwmon._limits,
             link=DemoHwmon._link,
             now=now,
         )
@@ -417,7 +483,11 @@ async def _render_tiles() -> None:
 def _save(name: str, app: App) -> None:
     ASSETS.mkdir(exist_ok=True)
     svg_path = ASSETS / f"{name}.svg"
-    svg_path.write_text(app.export_screenshot(title="gpuctl"))
+    svg = app.export_screenshot(title="gpuctl")
+    # librsvg collapses leading/consecutive ASCII spaces in <text> spans unless
+    # xml:space="preserve" is set, which makes adjacent styled cells look glued.
+    svg = svg.replace("<text ", '<text xml:space="preserve" ')
+    svg_path.write_text(svg)
     png_path = ASSETS / f"{name}.png"
     subprocess.run(
         ["rsvg-convert", "-o", str(png_path), str(svg_path)],
@@ -439,6 +509,9 @@ async def main() -> None:
     print(f"rendering at {datetime.now():%H:%M:%S}")
     await _render_overview()
     await _render_processes()
+    await _render_compact()
+    await _render_thermal()
+    await _render_quad()
     await _render_tiles()
 
 

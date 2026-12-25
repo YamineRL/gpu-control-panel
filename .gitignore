@@ -14,15 +14,15 @@ venv/
 # SVG sources produced next to the README screenshots
 assets/*.svg
 
-# Local tooling (code graph, agent worktrees); nothing here is needed to run
-.graft/
-/graft/
+# Local tooling (agent worktrees); nothing here is needed to run
 .claude/
 .fusion/
-.ignore
 
 # Pre-rename state files (kept locally as a backup, never published)
 .lact_tui_state
 .lact_tui_probe_interval
 .lact_tui_fancurve.json
 .gpuctl_layout
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
