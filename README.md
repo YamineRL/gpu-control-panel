@@ -7,7 +7,7 @@
 **AMD GPU fan control in the terminal, with live llama.cpp / Strata inference telemetry.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
 ![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey)
 ![Textual 8.2](https://img.shields.io/badge/Textual-8.2-5a56e0)
 
@@ -71,7 +71,7 @@ timers, and the charts are block glyphs rendered in a few milliseconds.
 - Linux with the `amdgpu` driver and a fan exposed through `pwm1`
   (`/sys/class/drm/card*/device/hwmon/hwmon*/pwm1`). Monitoring works without
   it; fan control does not.
-- Python 3.10 or newer.
+- Python 3.11 or newer.
 - `sudo` for fan writes. Read-only monitoring needs no privileges.
 
 ## Run it
@@ -100,6 +100,40 @@ gpuctl
 ```
 
 Pass `--debug` to show the discovered hwmon path as a startup toast.
+
+## Persistent fan daemon (`gpuctld`)
+
+By default, `gpuctl` runs standalone with lazy `sudo`: when you close the TUI,
+its child fan helper exits and returns the GPU to firmware auto so the fan can
+never get stuck at a fixed RPM.
+
+If you want your fan curve to **keep running after closing `gpuctl`** (and
+apply profile/curve/power-cap changes with **no `sudo` prompts**), install the
+optional systemd daemon (`packaging/gpuctld.service`):
+
+```sh
+# 1. Install the gpuctl / gpuctld entry points into the local venv
+.venv/bin/pip install -e . --no-build-isolation --no-deps
+
+# 2. Create the gpuctl group and add your user (for /run/gpuctl/control.sock)
+sudo groupadd -f gpuctl
+sudo usermod -aG gpuctl "$USER"
+
+# 3. Copy your config and install + start the service
+sudo install -d -m 755 /etc/gpuctl
+sudo cp ~/.config/gpuctl/config.toml /etc/gpuctl/config.toml
+sudo ln -sf "$PWD/.venv/bin/gpuctld" /usr/local/bin/gpuctld
+sudo cp packaging/gpuctld.service /etc/systemd/system/gpuctld.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now gpuctld
+```
+
+Log out and back in (or run `newgrp gpuctl`) so your shell picks up the
+`gpuctl` group. When `/run/gpuctl/control.sock` is present, `gpuctl` talks to
+`gpuctld` automatically and leaves the active fan curve running when you quit.
+
+Optional udev rules (`packaging/99-gpuctl.rules`) are also included if you want
+group-writable sysfs fan/power nodes without `gpuctld`.
 
 ## Keys
 
