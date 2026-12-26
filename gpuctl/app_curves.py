@@ -462,9 +462,9 @@ class CurvesMixin:
             self._curve_busy = False
 
     async def action_quit(self) -> None:
-        if self.fan_helper is not None or getattr(self, "_daemon_curve", False):
-            # Closing a native helper leaves the kernel-owned curve active;
-            # PWM helpers still restore firmware auto through their EXIT trap.
+        # Leave daemon-owned fan curves running after the TUI closes; only stop
+        # a local child fan_helper (preserving kernel-owned native curves).
+        if self.fan_helper is not None:
             await self._stop_curve(None, preserve_native=True)
         if self._metrics_server is not None:
             from .prometheus import stop_metrics_server

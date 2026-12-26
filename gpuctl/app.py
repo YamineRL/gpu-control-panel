@@ -208,7 +208,9 @@ class GpuCtlApp(MonitorMixin, ControlsMixin, CurvesMixin, App):
         self.screen.set_class(width < self.NARROW_BELOW, "narrow")
         self.screen.set_class(self.NARROW_BELOW <= width < self.MEDIUM_BELOW, "medium")
         self.screen.set_class(width < self.TINY_BELOW, "tiny")
-        if self.is_mounted:
+        size = (event.size.width, event.size.height)
+        if self.is_mounted and getattr(self, "_last_resize", None) != size:
+            self._last_resize = size
             self._request_refresh(update_graph=True)
 
     def on_mount(self) -> None:

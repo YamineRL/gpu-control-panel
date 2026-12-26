@@ -114,12 +114,12 @@ async def _ensure_password_prompts_for_each_operation() -> None:
         _stop_timers(app)
         app.push_screen_wait = fake_push
         assert await app._ensure_password() == "demo-pw"
-        assert app.sudo_password is None
+        assert app.sudo_password == "demo-pw"
         assert prompts == ["PasswordModal"]
-        # Each explicit operation asks again; no password is retained.
+        # Subsequent operations reuse the cached session password without re-prompting.
         assert await app._ensure_password() == "demo-pw"
-        assert prompts == ["PasswordModal", "PasswordModal"], prompts
-        assert app.sudo_password is None
+        assert prompts == ["PasswordModal"], prompts
+        assert app.sudo_password == "demo-pw"
 
 
 def test_ensure_password_prompts_for_each_operation() -> None:
@@ -168,10 +168,10 @@ async def _privileged_write_prompts_once() -> None:
             assert await app._privileged_write("/fake/pwm1", "128", "test")
             assert await app._privileged_write("/fake/pwm1", "129", "test")
             await pilot.pause()
-            assert app.sudo_password is None
+            assert app.sudo_password == "demo-pw"
     finally:
         app_module.sudo_write = original
-    assert prompts == ["PasswordModal", "PasswordModal"], prompts
+    assert prompts == ["PasswordModal"], prompts
     assert writes == [("/fake/pwm1", "128"), ("/fake/pwm1", "129")], writes
 
 
@@ -194,13 +194,14 @@ async def _profile_change_prompts_for_each_change() -> None:
         start = app.curve_config.active
         await pilot.press("p")
         await _wait_until(pilot, lambda: app.curve_config.active != start)
-        assert app.sudo_password is None, app.sudo_password
+        assert app.sudo_password == "demo-pw", app.sudo_password
         assert prompts == ["PasswordModal"], prompts
-        # A second profile change prompts again; no password is cached.
+        # A second profile change reuses the cached session password.
+        second = app.curve_config.active
         await pilot.press("p")
-        await _wait_until(pilot, lambda: prompts.count("PasswordModal") == 2)
-        assert prompts == ["PasswordModal", "PasswordModal"], prompts
-        assert app.sudo_password is None
+        await _wait_until(pilot, lambda: app.curve_config.active != second)
+        assert prompts == ["PasswordModal"], prompts
+        assert app.sudo_password == "demo-pw"
 
 
 def test_profile_change_prompts_for_each_change() -> None:

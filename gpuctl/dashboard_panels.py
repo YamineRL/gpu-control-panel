@@ -292,6 +292,14 @@ class CommandRibbon(Horizontal):
         padding: 0 1;
         background: $panel;
     }
+    CommandRibbon #ribbon-top {
+        width: 1fr;
+        height: 1;
+    }
+    CommandRibbon #ribbon-layouts {
+        width: auto;
+        height: 1;
+    }
     CommandRibbon #ribbon-state {
         width: 1fr;
         height: 1;
@@ -323,16 +331,18 @@ class CommandRibbon(Horizontal):
         self.can_focus = False
 
     def compose(self) -> ComposeResult:
-        yield Static("", id="ribbon-state", markup=False)
-        yield Button("GPU", id="gpu-select", compact=True)
-        for name, label in (("focus", "1 Focus"), ("classic", "2 Classic"),
-                            ("compact", "3 Compact"), ("thermal", "4 Thermal"),
-                            ("quad", "5 Quad")):
-            button = Button(label, id=f"layout-{name}", classes="ribbon-layout", compact=True)
-            button.can_focus = False
-            yield button
-        yield Static("", id="ribbon-clock", markup=False)
-        yield Button("? Help", id="help", compact=True)
+        with Horizontal(id="ribbon-top"):
+            yield Static("", id="ribbon-state", markup=False)
+            yield Button("GPU", id="gpu-select", compact=True)
+            yield Static("", id="ribbon-clock", markup=False)
+            yield Button("? Help", id="help", compact=True)
+        with Horizontal(id="ribbon-layouts"):
+            for name, label in (("focus", "1 Focus"), ("classic", "2 Classic"),
+                                ("compact", "3 Compact"), ("thermal", "4 Thermal"),
+                                ("quad", "5 Quad")):
+                button = Button(label, id=f"layout-{name}", classes="ribbon-layout", compact=True)
+                button.can_focus = False
+                yield button
 
     def set_layout(self, layout_name: str) -> None:
         for name, _label in (
@@ -599,7 +609,7 @@ class ControlDock(Meters):
         mode.overflow = "crop"
         self.query_one("#fan-mode", Static).update(mode)
         self.set_class(curve_emergency, "alert-crit")
-        self.set_class(sample.pwm_enable == 1 and not curve_emergency, "alert-warn")
+        self.set_class(False, "alert-warn")
 
 
 class HintFooter(Static):

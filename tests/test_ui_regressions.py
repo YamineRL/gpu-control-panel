@@ -354,17 +354,24 @@ def test_responsive_breakpoints_quad_and_narrow() -> None:
                 title = app.query_one(f"#quad-title-{mode}").render().plain.strip()
                 assert not title.endswith("min") and not title.endswith("max"), (mode, title)
 
-            # Medium 115x40: ribbon stays single-line and Help fits inside 115 cols.
+            # Medium 115x40: ribbon stays single-line, Help fits, and charts get >60% width.
             await pilot.resize_terminal(115, 40)
             await pilot.pause()
             assert app.screen.has_class("medium")
             assert app.query_one("#command-ribbon").region.height == 1
             assert app.query_one("#help").region.right <= 115
+            assert app.query_one("#requests").region.width <= 46
+            assert app.query_one("#chart-panel").region.width >= 68
 
-            # Tiny 60x38: ribbon stays single-line (does not stack vertically).
+            # Tiny 60x38 (phone): ribbon has 2 compact rows with tappable layout buttons.
             await pilot.resize_terminal(60, 38)
             await pilot.pause()
             assert app.screen.has_class("tiny")
-            assert app.query_one("#command-ribbon").region.height == 1
+            assert app.query_one("#command-ribbon").region.height == 2
+            assert app.query_one("#layout-focus").display
+            assert app.query_one("#layout-quad").display
+            await pilot.click("#layout-focus")
+            await pilot.pause()
+            assert app.layout_name == "focus"
 
     asyncio.run(run())

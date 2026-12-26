@@ -408,11 +408,14 @@ class ControlsMixin:
         self,
         cancel_message: str = "Cancelled - sudo password needed to change fan settings.",
     ) -> str | None:
-        """Prompt for one operation and return its password without caching it."""
+        """Lazy sudo: prompt once per session and cache the password in memory."""
+        if self.sudo_password is not None:
+            return self.sudo_password
         password = await self.push_screen_wait(PasswordModal())
         if password is None:
             self.notify(cancel_message, severity="warning", timeout=6)
             return None
+        self.sudo_password = password
         return password
 
     def _power_cap_target(self, watts: float | None) -> float:
@@ -466,6 +469,8 @@ class ControlsMixin:
                 return False
             result = await sudo_write(self.hwmon.power_cap_path, str(microwatts), password)
         if not result.ok:
+            if "password" in (result.message or "").lower():
+                self.sudo_password = None
             self.notify(f"{description} failed: {result.message}", severity="error", timeout=6)
             return False
         # Keep the cached limits consistent until the next backend poll.

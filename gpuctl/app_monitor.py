@@ -265,26 +265,31 @@ class MonitorMixin:
         now = time.monotonic()
         latest_host = self.host_samples[-1] if self.host_samples else None
         latest_gpu = self.samples[-1] if self.samples else Sample(t=now)
-        grid.update_tiles(
-            samples=self._spark_window(now),
-            hosts=self._host_window(now),
-            limits=self.hwmon.limits(),
-            link=self.hwmon.link,
-            now=now,
-        )
-        grid.update_compact(self._compact_rows)
-        meters.update_meters(
-            latest_gpu,
-            latest_host or HostSample(t=now),
-            self._snapshot,
-            self.hwmon.pwm_to_pct(latest_gpu.pwm or 0),
-            curve_target=self.curve.pct if self.curve else None,
-            curve_emergency=self.curve.emergency if self.curve else False,
-        )
+        if grid.display:
+            grid.update_tiles(
+                samples=self._spark_window(now),
+                hosts=self._host_window(now),
+                limits=self.hwmon.limits(),
+                link=self.hwmon.link,
+                now=now,
+            )
+            grid.update_compact(self._compact_rows)
+        if meters.display:
+            meters.update_meters(
+                latest_gpu,
+                latest_host or HostSample(t=now),
+                self._snapshot,
+                self.hwmon.pwm_to_pct(latest_gpu.pwm or 0),
+                curve_target=self.curve.pct if self.curve else None,
+                curve_emergency=self.curve.emergency if self.curve else False,
+            )
         table.update_records(self._snapshot.history)
-        strip.update_status(self._snapshot, latest_host, frozen=self._frozen)
+        if strip.display:
+            strip.update_status(self._snapshot, latest_host, frozen=self._frozen)
         if latest_host is not None:
-            self._ui_widget("host", HostPanel).update_host(latest_host)
+            host_panel = self._ui_widget("host", HostPanel)
+            if host_panel.display:
+                host_panel.update_host(latest_host)
         psi_full = None
         if latest_host is not None:
             psi_full = latest_host.memory_full_psi10
@@ -297,39 +302,40 @@ class MonitorMixin:
             layout_name=self.layout_name, psi_full=psi_full or 0.0,
             emergency=emergency,
         )
-        if self._snapshot.state == "prefill":
-            rates = [
-                prefill
-                for _, _gen, prefill in self._inference_history
-                if prefill is not None
+        if hero.display:
+            if self._snapshot.state == "prefill":
+                rates = [
+                    prefill
+                    for _, _gen, prefill in self._inference_history
+                    if prefill is not None
+                ][-60:]
+                session_started = getattr(grid, "_session_started", 0.0)
+                session_rates = [
+                    prefill
+                    for at, _gen, prefill in self._inference_history
+                    if at >= session_started and prefill is not None
+                ][-60:]
+            else:
+                rates = [
+                    gen for _, gen, _prefill in self._inference_history if gen is not None
+                ][-60:]
+                session_started = getattr(grid, "_session_started", 0.0)
+                session_rates = [
+                    gen
+                    for at, gen, _prefill in self._inference_history
+                    if at >= session_started and gen is not None
+                ][-60:]
+            power_rates = [
+                sample.power_w for sample in self._spark_window(now)
+                if sample.power_w is not None
             ][-60:]
-            session_started = getattr(grid, "_session_started", 0.0)
-            session_rates = [
-                prefill
-                for at, _gen, prefill in self._inference_history
-                if at >= session_started and prefill is not None
-            ][-60:]
-        else:
-            rates = [
-                gen for _, gen, _prefill in self._inference_history if gen is not None
-            ][-60:]
-            session_started = getattr(grid, "_session_started", 0.0)
-            session_rates = [
-                gen
-                for at, gen, _prefill in self._inference_history
-                if at >= session_started and gen is not None
-            ][-60:]
-        power_rates = [
-            sample.power_w for sample in self._spark_window(now)
-            if sample.power_w is not None
-        ][-60:]
-        hero.update_band(
-            latest_gpu, latest_host, self._snapshot,
-            limits=self.hwmon.limits(), rates=rates,
-            session_rates=session_rates, power_rates=power_rates,
-            curve_target=self.curve.pct if self.curve else None,
-            profile_name=self.curve_config.active, frozen=self._frozen,
-        )
+            hero.update_band(
+                latest_gpu, latest_host, self._snapshot,
+                limits=self.hwmon.limits(), rates=rates,
+                session_rates=session_rates, power_rates=power_rates,
+                curve_target=self.curve.pct if self.curve else None,
+                profile_name=self.curve_config.active, frozen=self._frozen,
+            )
         self._update_curve_preview()
 
     def _update_graph_history(self) -> None:
