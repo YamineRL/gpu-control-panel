@@ -212,10 +212,13 @@ class MonitorMixin:
             return
         self._refresh_pending = True
         self._refresh_graph_pending = update_graph
-        if not self.call_later(self._flush_refresh):
-            # Not running (or shutting down): paint synchronously instead
-            # of leaving the pending flag stuck.
-            self._flush_refresh()
+        try:
+            # Coalesce GPU, host, and inference worker completions arriving
+            # within the same poll tick into a single frame repaint.
+            self.set_timer(0.05, self._flush_refresh)
+        except Exception:
+            if not self.call_later(self._flush_refresh):
+                self._flush_refresh()
 
     def _flush_refresh(self) -> None:
         self._refresh_pending = False

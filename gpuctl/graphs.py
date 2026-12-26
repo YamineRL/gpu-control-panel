@@ -802,25 +802,22 @@ class ChartView(Widget):
         self._events = tuple(events)
         self._glyph_mode = glyph_mode
         self._has_data = any(item.points for item in self._series)
+        # Skip repainting when the snapped chart key is unchanged, avoiding
+        # massive redundant truecolor redraws on every poll tick.
+        if self._has_data and self._cache_key is not None and self._cache_text is not None:
+            width, height = self.size.width, self.size.height
+            if width >= 4 and height >= 1 and self._build_cache_key(width, height) == self._cache_key:
+                return
         self.refresh()
 
-    def render(self) -> Text:
-        width, height = self.size.width, self.size.height
-        if width < 4 or height < 1:
-            return Text("")
-        if not self._has_data:
-            return Text(self._empty_text, style=_DIM)
-        # Repeat renders at the same size with the same data (focus changes,
-        # unrelated widget refreshes) must not re-plot the whole chart.
-        # Use the same canonical window as render_chart.  Without this,
-        # snap=True charts re-plot on every tick even when no bucket changed.
+    def _build_cache_key(self, width: int, height: int) -> tuple:
         _, _, cache_x_range, _, _, _ = _chart_metrics(
             self._series, width, height, self._x_range, self._y_range,
             title=self._title, y_fmt=self._y_fmt or (lambda value: f"{value:.0f}"),
             x_axis=True, x_labels=self._x_labels, gutter=self._gutter,
             end_labels=self._end_labels, snap=self._snap,
         )
-        key = (
+        return (
             width,
             height,
             _series_key(self._series),
@@ -836,6 +833,16 @@ class ChartView(Widget):
             None if self._title is None else self._title.plain,
             None if self._title_right is None else self._title_right.plain,
         )
+
+    def render(self) -> Text:
+        width, height = self.size.width, self.size.height
+        if width < 4 or height < 1:
+            return Text("")
+        if not self._has_data:
+            return Text(self._empty_text, style=_DIM)
+        # Repeat renders at the same size with the same data (focus changes,
+        # unrelated widget refreshes) must not re-plot the whole chart.
+        key = self._build_cache_key(width, height)
         if key == self._cache_key and self._cache_text is not None:
             return self._cache_text
         out = render_chart(
