@@ -437,6 +437,14 @@ def _grid_to_lines(
     return lines
 
 
+def _latest_values(series: Sequence[Series]) -> list[float | None]:
+    """The newest finite reading of each series, not resampled."""
+    return [
+        next((y for _, y in reversed(item.points) if math.isfinite(y)), None)
+        for item in series
+    ]
+
+
 def _chart_metrics(
     series: Sequence[Series],
     width: int,
@@ -466,11 +474,7 @@ def _chart_metrics(
         gutter_width = max((len(y_fmt(value)) for value in ticks), default=1) + 1
     right_width = 0
     if end_labels:
-        latest = [
-            next((y for _, y in reversed(item.points) if math.isfinite(y)), None)
-            for item in series
-        ]
-        texts = [y_fmt(value) for value in latest if value is not None]
+        texts = [y_fmt(value) for value in _latest_values(series) if value is not None]
         if texts:
             right_width = max(len(text) for text in texts) + 2
     columns = max(width - gutter_width - right_width, 2)
@@ -578,6 +582,9 @@ def render_chart(
     # nudged down when two curves end in the same row.
     end_rows: dict[int, Text] = {}
     if right_width:
+        # Print the readings that sized the column. The last plot column is a
+        # mean, so after a sharp drop its text is longer and the row wraps.
+        latest = _latest_values(series)
         placed: list[tuple[int, int]] = []
         for index, value in enumerate(last_values):
             if value is not None:
@@ -592,7 +599,7 @@ def render_chart(
             label = Text(" ")
             label.append("◂", style=palette.style(palette.lines[index], None))
             label.append(
-                f"{y_fmt(last_values[index]):<{right_width - 2}}",
+                f"{y_fmt(latest[index]):<{right_width - 2}}",
                 style=Style(color=palette.lines[index], bold=True),
             )
             end_rows[row] = label

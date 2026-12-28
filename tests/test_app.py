@@ -838,6 +838,31 @@ def test_axes_chart_scrolls_without_boiling() -> None:
     assert not scrolled(plot(base - 0.73, False), plot(base + 1.27, False))
 
 
+def test_end_labels_fit_when_a_reading_drops() -> None:
+    """A sharp drop to idle must not push the end labels past the chart width.
+
+    The last plot column averages in the high readings, so its text is longer
+    than the latest value. An overlong row wraps and cuts the chart in pieces.
+    """
+    from gpuctl.graphs import Series, render_chart
+
+    clock = [(float(i), 1833.0) for i in range(300)] + [(299.5, 35.0)]
+    power = [(float(i), 139.0) for i in range(300)] + [(299.5, 20.0)]
+    chart = render_chart(
+        [Series(clock, "#38d6f5", (6, 38, 52)), Series(power, "#ff9a3c", (56, 26, 6))],
+        60,
+        10,
+        x_range=(0.0, 300.0),
+        y_range=(0.0, 2000.0),
+        end_labels=True,
+    )
+    lines = chart.plain.splitlines()
+    assert len(lines) == 10, chart.plain
+    assert max(map(len, lines)) <= 60, chart.plain
+    labels = [line.split("\u25c2")[1].strip() for line in lines if "\u25c2" in line]
+    assert labels == ["35", "20"], chart.plain
+
+
 def test_graph_span_fills_width() -> None:
     """A young history fills most of the width, and old bars hold still.
 
@@ -1455,6 +1480,7 @@ if __name__ == "__main__":
     test_crit_line_is_drawn_in_range()
     test_time_ticks_are_round_and_end_at_now()
     test_axes_chart_scrolls_without_boiling()
+    test_end_labels_fit_when_a_reading_drops()
     test_graph_span_fills_width()
     test_inference_rates()
     test_history_rate_is_run_mean()
