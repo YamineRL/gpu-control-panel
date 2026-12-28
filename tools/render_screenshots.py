@@ -115,7 +115,8 @@ def _sample(t: float, edge: float, junction: float, mem: float, pct: float) -> S
         gpu_busy_pct=99,
         mem_busy_pct=round(18 + pct * 0.55),
         power_w=round(118.0 + pct * 2.9, 1),
-        vram_used=round((8.4 + pct * 0.10) * GIB),
+        # Strata fills VRAM first and spills the rest to RAM, so it stays full.
+        vram_used=round((23.4 + pct * 0.002) * GIB),
         vram_total=24 * GIB,
         gtt_used=round(2.2 * GIB),
         gtt_total=16 * GIB,
@@ -125,7 +126,7 @@ def _sample(t: float, edge: float, junction: float, mem: float, pct: float) -> S
 
 
 def _host(now: float, count: int = 240, step: float = 0.5) -> list[HostSample]:
-    """The machine around the card: busy CPU, 19 of 32 GB, light disk."""
+    """The machine around the card: busy CPU, 27 of 32 GB, light disk."""
     rng = random.Random(96)
     out: list[HostSample] = []
     for index in range(count):
@@ -142,9 +143,12 @@ def _host(now: float, count: int = 240, step: float = 0.5) -> list[HostSample]:
                     max(0.0, min(100.0, cpu + 30.0 * math.sin(core * 1.7) + rng.uniform(-8, 8)))
                     for core in range(16)
                 ],
-                ram_cache=int(7.4 * GIB),
-                ram_used=int((19.2 + 1.6 * frac) * GIB),
+                ram_cache=int(3.6 * GIB),
+                ram_used=int((26.8 + 0.6 * frac) * GIB),
                 ram_total=int(32.0 * GIB),
+                cgroup_used=int(20.5 * GIB),
+                cgroup_anon=int(20.5 * GIB),
+                cgroup_file=0,
                 swap_used=int(1.2 * GIB),
                 swap_total=int(8.0 * GIB),
                 memory_psi10=0.0,
@@ -289,10 +293,10 @@ def _processes() -> list[GpuProcess]:
             dev=0,
             type_label="Compute",
             gpu_pct=97.0,
-            vram_kib=18_380_800,
+            vram_kib=23_697_818,
             gtt_kib=2_236_416,
             cpu_pct=11.0,
-            host_mem_kib=2_797_568,
+            host_mem_kib=21_495_808,
             command=f"strata-nemochonk --model {MODEL}.gguf --port 8080",
         ),
         GpuProcess(
