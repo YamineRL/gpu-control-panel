@@ -57,8 +57,8 @@ KEEP_SVG = False
 
 # Everything below is invented; keep it generic so the screenshots stay
 # portable and leak nothing about the machine that produced them.
-MODEL = "Qwen4-27B-Q4_K_M"
-ORIGIN = "llama-server"
+MODEL = "Mistral-Nemochonk-Nano-95B"
+ORIGIN = "strata"
 CTX_TOTAL = 98_304
 GIB = 1024**3
 
@@ -249,7 +249,7 @@ def _inference(
                 ctx_used=61_440,
                 ctx_total=CTX_TOTAL,
                 requests=13,
-                history=_requests(now),
+                history=_requests(time.time()),
             ),
         )
     )
@@ -293,7 +293,7 @@ def _processes() -> list[GpuProcess]:
             gtt_kib=2_236_416,
             cpu_pct=11.0,
             host_mem_kib=2_797_568,
-            command=f"llama-server -m {MODEL}.gguf --port 8080",
+            command=f"strata-nemochonk --model {MODEL}.gguf --port 8080",
         ),
         GpuProcess(
             pid=1103,
@@ -373,6 +373,12 @@ def _fill(app: GpuCtlApp) -> None:
     snapshots = _inference(now)
     for timestamp, snapshot in snapshots:
         grid.push_inference(snapshot, timestamp)
+    # The Speed chart and the hero range read the app's own history.
+    app._inference_history.clear()
+    app._inference_history.extend(
+        (timestamp, snapshot.gen_tps, snapshot.prefill_tps)
+        for timestamp, snapshot in snapshots
+    )
     app._snapshot = snapshots[-1][1]
     app._inference_seen = True
     app._refresh_dashboard()

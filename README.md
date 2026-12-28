@@ -55,6 +55,10 @@ timers, and the charts are block glyphs rendered in a few milliseconds.
 
 ## Screenshots
 
+<img src="assets/quad.png" width="920" alt="Quad layout: temperature, power, VRAM and speed charts together, with recent requests beside them">
+
+<em>The Quad layout (<code>5 Quad</code> in the top bar): all four charts at once.</em>
+
 <table>
 <tr>
 <td width="50%"><img src="assets/overview.png" alt="Main screen"></td>
