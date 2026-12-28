@@ -214,12 +214,12 @@ def _inference(
                 state="prefill",
                 prefill_tps=rate,
                 last_prefill_tps=rate,
-                last_gen_tps=34.1,
+                last_gen_tps=100.8,
                 decoded_tokens=1180,
                 **common,
             )
         else:
-            rate = 33.4 + 2.4 * math.sin(index / 8.5) + rng.uniform(-1.3, 1.3)
+            rate = 100.0 + 5.0 * math.sin(index / 8.5) + rng.uniform(-2.5, 2.5)
             snapshot = InferenceSnapshot(
                 state="generate",
                 gen_tps=rate,
@@ -238,9 +238,9 @@ def _inference(
                 model=MODEL,
                 origin=ORIGIN,
                 state="generate",
-                gen_tps=34.6,
+                gen_tps=102.4,
                 last_prefill_tps=1842.0,
-                last_gen_tps=34.6,
+                last_gen_tps=102.4,
                 prompt_tokens=61_440,
                 prompt_processed=61_440,
                 prompt_cached=49_152,
@@ -265,7 +265,7 @@ def _requests(now: float) -> tuple[RequestRecord, ...]:
         prompt = rng.randint(6_000, 31_000)
         reused = round(prompt * rng.uniform(0.0, 0.98))
         output = rng.randint(90, 2_400)
-        duration = round(output / rng.uniform(18.0, 32.0) + 4.0, 1)
+        duration = round(output / rng.uniform(92.0, 108.0) + 4.0, 1)
         rows.append(
             RequestRecord(
                 at=at,
